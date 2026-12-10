@@ -59,6 +59,7 @@ export {
 	type PartialActorCriticPromptsConfig,
 	parsePartialConfig,
 	readConfigFileIfExists,
+	SUBMIT_FOLLOWUP_TOOL_NAME,
 	THINKING_LEVELS,
 } from "./config.ts";
 export {
@@ -116,6 +117,7 @@ export {
 
 export const STATE_ENTRY_TYPE = "actor-critic-state";
 export const CRITIQUE_MESSAGE_TYPE = "actor-critic-critique";
+export const REVIEW_ENTRY_TYPE = "actor-critic-review";
 export const COMPLETION_ENTRY_TYPE = "actor-critic-completion";
 const STATUS_KEY = "actor-critic";
 
@@ -130,6 +132,11 @@ export interface ActorCriticExtensionOptions {
 	readonly config?: PartialActorCriticConfig | undefined;
 	readonly agentDir?: string | undefined;
 	readonly modelRuntime?: ModelRuntime | undefined;
+}
+
+export interface ReviewEntryData {
+	readonly review: string;
+	readonly iteration?: number | undefined;
 }
 
 export interface CompletionEntryData {
@@ -152,6 +159,7 @@ interface TransientTask {
 
 interface PendingActorFollowUp {
 	readonly text: string;
+	readonly review?: string | undefined;
 	readonly framing: FollowupFraming;
 	readonly iteration: number;
 }
@@ -411,12 +419,37 @@ export function createActorCriticExtension(
 			body: string,
 			iteration?: number | undefined,
 			paddingX = 1,
+			label = "Critic",
 		): Box {
 			const iterLabel = iteration !== undefined ? ` #${iteration}` : "";
-			const badge = theme.fg("accent", `[Critic${iterLabel}]`);
+			const badge = theme.fg("accent", `[${label}${iterLabel}]`);
 			const box = new Box(paddingX, 1, (text) => theme.bg("customMessageBg", text));
 			box.addChild(new Text(`${badge}\n${body}`, 0, 0));
 			return box;
+		}
+
+		function deliverReviewNote(
+			ctx: ExtensionContext,
+			review: string | undefined,
+			iteration?: number | undefined,
+		): void {
+			if (review === undefined || review.trim().length === 0) {
+				return;
+			}
+			pi.appendEntry<ReviewEntryData>(REVIEW_ENTRY_TYPE, {
+				review,
+				...(iteration !== undefined ? { iteration } : {}),
+			});
+			if (ctx.mode === "tui") {
+				return;
+			}
+			if (ctx.hasUI) {
+				ctx.ui.notify(review, "info");
+				return;
+			}
+			if (ctx.mode === "print") {
+				console.error(`[Critic review] ${review}`);
+			}
 		}
 
 		function deliverCompletionMessage(ctx: ExtensionContext, summary: string | undefined): void {
@@ -448,6 +481,22 @@ export function createActorCriticExtension(
 				return renderCriticBox(theme, rawText, message.details?.iteration, outputPad);
 			},
 		);
+
+		pi.registerEntryRenderer<ReviewEntryData>(REVIEW_ENTRY_TYPE, (entry, _options, theme) => {
+			const rawData: unknown = entry.data;
+			const review =
+				isPlainObject(rawData) && typeof rawData["review"] === "string"
+					? rawData["review"]
+					: undefined;
+			if (review === undefined || review.trim().length === 0) {
+				return undefined;
+			}
+			const iteration =
+				isPlainObject(rawData) && typeof rawData["iteration"] === "number"
+					? rawData["iteration"]
+					: undefined;
+			return renderCriticBox(theme, review, iteration, 1, "Critic review");
+		});
 
 		pi.registerEntryRenderer<CompletionEntryData>(
 			COMPLETION_ENTRY_TYPE,
@@ -730,6 +779,7 @@ export function createActorCriticExtension(
 				const isActorFirstDialog = firstDialogPending;
 				firstDialogPending = false;
 				persistState();
+				deliverReviewNote(ctx, decision.review);
 
 				const actorPromptText = isActorFirstDialog
 					? formatActorInitialPrompt(config.prompts, decision.followUp, config.actorLanguage)
@@ -893,6 +943,7 @@ export function createActorCriticExtension(
 			iterationCount += 1;
 			pendingFollowUpToActor = {
 				text: decision.followUp,
+				...(decision.review !== undefined ? { review: decision.review } : {}),
 				framing: config.followupFraming,
 				iteration: iterationCount,
 			};
@@ -911,6 +962,8 @@ export function createActorCriticExtension(
 				}
 				return;
 			}
+
+			deliverReviewNote(ctx, next.review, next.iteration);
 
 			if (next.framing === "user") {
 				expectingExtensionFollowUpCount += 1;

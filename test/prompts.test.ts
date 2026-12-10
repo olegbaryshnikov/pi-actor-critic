@@ -178,6 +178,9 @@ describe("prompts and message squashing", () => {
 			`# User query\nadd retry logic to fetch client\n\n${DEFAULT_PROMPTS.formulateTask}`,
 		);
 		expect(formulate.text).toContain(
+			"Use submit_followup for the other agent's next instruction; put optional review notes in review.",
+		);
+		expect(formulate.text).toContain(
 			"When the task is finished, call finish_task with a short completion message in summary.",
 		);
 
@@ -187,6 +190,7 @@ describe("prompts and message squashing", () => {
 			undefined,
 			false,
 		);
+		expect(formulateSubsequent.text).not.toContain(DEFAULT_PROMPTS.handoffInstruction);
 		expect(formulateSubsequent.text).not.toContain(DEFAULT_PROMPTS.completionInstruction);
 
 		const critique = formatCritiqueMessage(DEFAULT_PROMPTS, "Handle HTTP 429 Retry-After header.");
@@ -221,9 +225,10 @@ describe("prompts and message squashing", () => {
 			"# Уточнение пользователя\nKeep `URLSearchParams` untouched in `src/net/query.ts`.",
 		);
 		expect(criticFirst.text).toContain(`# Его вывод\n${verbatimSquashedOutput}`);
+		expect(criticFirst.text).toContain("submit_followup");
 		expect(criticFirst.text).toContain("finish_task");
 		expect(criticFirst.text).toContain(
-			"Используй русский язык как рабочий, но задачи и следующие сообщения для другого агента пиши на языке: English.",
+			"Используй русский язык как рабочий и для review, но prompt для другого агента пиши на языке: English.",
 		);
 
 		// Critic second review prompt has ONLY Russian output heading + verbatim output (no task, no language reminder)
@@ -273,12 +278,16 @@ describe("prompts and message squashing", () => {
 			`# Запрос пользователя\nalso export formatUrl\n\n${LOCALE_DICTIONARIES.ru.formulateFollowup}`,
 		);
 		expect(formulateSubsequent.text).not.toContain("English");
+		expect(formulateSubsequent.text).not.toContain(LOCALE_DICTIONARIES.ru.handoffInstruction);
 		expect(formulateSubsequent.text).not.toContain(LOCALE_DICTIONARIES.ru.clarityInstruction);
 		expect(formulateSubsequent.text).not.toContain(LOCALE_DICTIONARIES.ru.completionInstruction);
+		expect(formulateFirst.text).toContain(LOCALE_DICTIONARIES.ru.handoffInstruction);
 		expect(formulateFirst.text).toContain(LOCALE_DICTIONARIES.ru.clarityInstruction);
 		expect(formulateFirst.text).toContain(LOCALE_DICTIONARIES.ru.completionInstruction);
+		expect(criticFirst.text).toContain(LOCALE_DICTIONARIES.ru.handoffInstruction);
 		expect(criticFirst.text).toContain(LOCALE_DICTIONARIES.ru.clarityInstruction);
 		expect(criticFirst.text).toContain(LOCALE_DICTIONARIES.ru.completionInstruction);
+		expect(criticSecond.text).not.toContain(LOCALE_DICTIONARIES.ru.handoffInstruction);
 		expect(criticSecond.text).not.toContain(LOCALE_DICTIONARIES.ru.clarityInstruction);
 		expect(criticSecond.text).not.toContain(LOCALE_DICTIONARIES.ru.completionInstruction);
 	});
@@ -491,12 +500,13 @@ describe("prompts and message squashing", () => {
 		expect(formatCritiqueMessage(prompts, adversarialFollowup)).toBe(`CRIT=${adversarialFollowup}`);
 	});
 
-	it("keeps completionInstruction configurable via templates and resolves missing/blank finish_task summaries to localized taskFinishedNote", () => {
+	it("keeps handoffInstruction and completionInstruction configurable via templates and resolves missing/blank finish_task summaries to localized taskFinishedNote", () => {
 		const customCompletionPrompts = resolveLocalizedPrompts("de", "ru", {
+			handoffInstruction: "Передавай инструкцию через submit_followup, а заметки — в review.",
 			completionInstruction: "Передай итоговую сводку в finish_task.summary.",
 			criticInitialReview:
-				"TASK: {{task}}\nOUT: {{output}}\n{{clarityInstruction}} | {{completionInstruction}}",
-			formulateInitial: "QUERY: {{query}}\n{{completionInstruction}}",
+				"TASK: {{task}}\nOUT: {{output}}\n{{handoffInstruction}} | {{clarityInstruction}} | {{completionInstruction}}",
+			formulateInitial: "QUERY: {{query}}\n{{handoffInstruction}}\n{{completionInstruction}}",
 		});
 
 		const initialReview = buildCriticReviewPrompt({
@@ -508,6 +518,9 @@ describe("prompts and message squashing", () => {
 			criticLanguage: "ru",
 			actorLanguage: "de",
 		});
+		expect(initialReview.text).toContain(
+			"Передавай инструкцию через submit_followup, а заметки — в review.",
+		);
 		expect(initialReview.text).toContain("Передай итоговую сводку в finish_task.summary.");
 
 		const initialFormulate = buildCriticFormulatePrompt(
@@ -518,10 +531,16 @@ describe("prompts and message squashing", () => {
 			{ criticLanguage: "ru", actorLanguage: "de" },
 		);
 		expect(initialFormulate.text).toBe(
-			"QUERY: check cache\nПередай итоговую сводку в finish_task.summary.",
+			"QUERY: check cache\nПередавай инструкцию через submit_followup, а заметки — в review.\nПередай итоговую сводку в finish_task.summary.",
 		);
 
-		// Disallow {{completionInstruction}} in subsequent-turn templates
+		// Disallow {{handoffInstruction}} and {{completionInstruction}} in subsequent-turn templates
+		expect(() =>
+			validatePromptTemplate("criticReview", "{{output}} {{handoffInstruction}}"),
+		).toThrow(/Invalid placeholder "\{\{handoffInstruction\}\}" in "prompts\.criticReview"/);
+		expect(() =>
+			validatePromptTemplate("formulateFollowup", "{{query}} {{handoffInstruction}}"),
+		).toThrow(/Invalid placeholder "\{\{handoffInstruction\}\}" in "prompts\.formulateFollowup"/);
 		expect(() =>
 			validatePromptTemplate("criticReview", "{{output}} {{completionInstruction}}"),
 		).toThrow(/Invalid placeholder "\{\{completionInstruction\}\}" in "prompts\.criticReview"/);

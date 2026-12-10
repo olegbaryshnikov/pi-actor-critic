@@ -27,7 +27,10 @@ import {
 	type CompletionEntryData,
 	FINISH_TASK_TOOL_NAME,
 	type PartialActorCriticConfig,
+	REVIEW_ENTRY_TYPE,
+	type ReviewEntryData,
 	STATE_ENTRY_TYPE,
+	SUBMIT_FOLLOWUP_TOOL_NAME,
 	createActorCriticExtension,
 } from "../src/index.ts";
 
@@ -36,6 +39,13 @@ function getCompletionMessages(session: AgentSession): string[] {
 		.getEntries()
 		.filter((entry) => entry.type === "custom" && entry.customType === COMPLETION_ENTRY_TYPE)
 		.map((entry) => (entry.type === "custom" ? (entry.data as CompletionEntryData).message : ""));
+}
+
+function getReviewEntries(session: AgentSession): ReviewEntryData[] {
+	return session.sessionManager
+		.getEntries()
+		.filter((entry) => entry.type === "custom" && entry.customType === REVIEW_ENTRY_TYPE)
+		.map((entry) => (entry.type === "custom" ? (entry.data as ReviewEntryData) : { review: "" }));
 }
 
 function getMessageText(message: Message): string {
@@ -798,9 +808,10 @@ export default function (pi: ExtensionAPI): void {
 			"# Уточнение пользователя\nCollapse consecutive spaces into a single `-`.",
 		);
 		expect(criticFirstMsg).toContain(`# Его вывод\n${iter1CodeSummary}`);
+		expect(criticFirstMsg).toContain("submit_followup");
 		expect(criticFirstMsg).toContain("finish_task");
 		expect(criticFirstMsg).toContain(
-			"Используй русский язык как рабочий, но задачи и следующие сообщения для другого агента пиши на языке: English.",
+			"Используй русский язык как рабочий и для review, но prompt для другого агента пиши на языке: English.",
 		);
 
 		// 3. Actor Iteration 2 received Critic follow-up framed with Actor's English `# Agent critique` header (NOT Russian!)
@@ -892,8 +903,9 @@ export default function (pi: ExtensionAPI): void {
 
 		// Critic Dialog 1 got Russian query header + Russian formulateTask + mixed-language instruction for English Actor
 		expect(criticUserTurns[0]?.[0]).toContain("# Запрос пользователя\nдобавь модуль версии");
+		expect(criticUserTurns[0]?.[0]).toContain("submit_followup");
 		expect(criticUserTurns[0]?.[0]).toContain(
-			"Используй русский язык как рабочий, но задачи и следующие сообщения для другого агента пиши на языке: English.",
+			"Используй русский язык как рабочий и для review, но prompt для другого агента пиши на языке: English.",
 		);
 
 		// Actor Dialog 1 got Critic's formulated task + one-time "Respond in English."
@@ -949,7 +961,7 @@ export default function (pi: ExtensionAPI): void {
 				? (lastState.data as { lastOutcome?: string; lastError?: string })
 				: undefined;
 		expect(stateData?.lastOutcome).toBe("inconclusive");
-		expect(stateData?.lastError).toMatch(/without calling finish_task/);
+		expect(stateData?.lastError).toMatch(/without calling submit_followup or finish_task/);
 
 		// Also verify formulateTaskWithCritic: true when Critic emits empty output without finish_task
 		const formulateHarness = await createHarness({
@@ -983,7 +995,7 @@ export default function (pi: ExtensionAPI): void {
 				? (lastFormulateState.data as { lastOutcome?: string; lastError?: string })
 				: undefined;
 		expect(formulateData?.lastOutcome).toBe("inconclusive");
-		expect(formulateData?.lastError).toMatch(/without calling finish_task/);
+		expect(formulateData?.lastError).toMatch(/without calling submit_followup or finish_task/);
 	});
 
 	it("preserves whitespace-sensitive tasks, clarifications, Actor outputs, and Critic follow-ups verbatim end-to-end", async () => {
@@ -1833,5 +1845,592 @@ export default function (pi: ExtensionAPI): void {
 		expect(fallbackRun.stdout.trim()).toBe("");
 		expect(fallbackRun.stderr.trim()).toBe("[Critic] Задача завершена.");
 		expect(fallbackRun.stderr).not.toContain("Inspection note before empty finish_task");
+	});
+
+	it("separates submit_followup prompt from review notes across user/critique framing, initial task formulation, TUI rendering, and Critic session history without polluting Actor LLM context", async () => {
+		const cwd = makeTempDir("pi-ac-handoff-tui-");
+		writeFileSync(join(cwd, "app.mjs"), "export const v = 1;\n", "utf-8");
+
+		// 1. Standard review handoff in TUI mode: tests both `user` and `critique` framing, verbatim payload preservation,
+		//    optional omitted/blank review notes, non-forwarding of accompanying commentary, and Critic session history storage.
+		const reviewHarness = await createHarness({
+			cwd,
+			persistentSession: true,
+			config: {
+				actorLanguage: "en",
+				criticLanguage: "ru",
+				followupFraming: "user",
+			},
+		});
+
+		const tuiNotifications: string[] = [];
+		const mockTheme = {
+			fg: (_color: string, text: string) => text,
+			bg: (_color: string, text: string) => text,
+		};
+		await reviewHarness.session.bindExtensions({
+			mode: "tui",
+			uiContext: {
+				notify: (message: string) => {
+					tuiNotifications.push(message);
+				},
+				setStatus: () => {},
+				setWorkingMessage: () => {},
+				theme: mockTheme,
+			} as never,
+		});
+
+		const appendedReviewEntries: Array<{ id: string; customType: string; data?: unknown }> = [];
+		reviewHarness.session.subscribe((event) => {
+			if (
+				event.type === "entry_appended" &&
+				event.entry.type === "custom" &&
+				event.entry.customType === REVIEW_ENTRY_TYPE
+			) {
+				appendedReviewEntries.push(event.entry);
+			}
+		});
+
+		const verbatimPrompt1 = "  Update `app.mjs`:\n\texport const v = 2;  \n";
+		const verbatimReview1 = "  Проверен `app.mjs`: значение `v` равно 1 вместо 2.  ";
+		const verbatimPrompt2 = "Also export `ready = true` from `app.mjs`.";
+
+		const actorSeenMessages: Message[][] = [];
+		const criticSeenPrompts: string[][] = [];
+
+		reviewHarness.actorFaux.setResponses([
+			(ctx) => {
+				actorSeenMessages.push([...ctx.messages]);
+				return fauxAssistantMessage("Draft v1.");
+			},
+			(ctx) => {
+				actorSeenMessages.push([...ctx.messages]);
+				return fauxAssistantMessage("Updated v = 2.");
+			},
+			(ctx) => {
+				actorSeenMessages.push([...ctx.messages]);
+				return fauxAssistantMessage("Added ready = true.");
+			},
+		]);
+
+		reviewHarness.criticFaux.setResponses([
+			// Iteration 1: Critic emits accompanying commentary + submit_followup with both prompt and review.
+			// Because submit_followup sets terminate: true, Critic's turn ends immediately without another LLM call!
+			(ctx) => {
+				criticSeenPrompts.push(getUserMessages(ctx));
+				return fauxAssistantMessage([
+					fauxText("Accompanying Critic text that MUST NOT reach Actor or duplicate review."),
+					fauxToolCall(SUBMIT_FOLLOWUP_TOOL_NAME, {
+						prompt: verbatimPrompt1,
+						review: verbatimReview1,
+					}),
+				]);
+			},
+			// Iteration 2: switch framing at runtime? No, test omitted/whitespace review note here!
+			(ctx) => {
+				criticSeenPrompts.push(getUserMessages(ctx));
+				return fauxAssistantMessage([
+					fauxText("More accompanying Critic chatter to ignore."),
+					fauxToolCall(SUBMIT_FOLLOWUP_TOOL_NAME, {
+						prompt: verbatimPrompt2,
+						review: "   \n\t  ",
+					}),
+				]);
+			},
+			// Iteration 3: conclude with finish_task
+			() =>
+				fauxAssistantMessage([
+					fauxToolCall(FINISH_TASK_TOOL_NAME, {
+						summary: "Проверка завершена.",
+					}),
+				]),
+		]);
+
+		await reviewHarness.session.prompt("Set v = 2 and ready = true in app.mjs");
+
+		// Initial Critic prompt requested submit_followup + review in Russian and prompt in English
+		expect(criticSeenPrompts[0]?.[0]).toContain(SUBMIT_FOLLOWUP_TOOL_NAME);
+		expect(criticSeenPrompts[0]?.[0]).toContain("review");
+		expect(criticSeenPrompts[0]?.[0]).toContain(
+			"Используй русский язык как рабочий и для review, но prompt для другого агента пиши на языке: English.",
+		);
+		// Subsequent Critic turn did NOT repeat handoff/completion/language instructions
+		expect(criticSeenPrompts[1]?.[1]).toBe("# Его вывод\nUpdated v = 2.");
+
+		// Actor Iteration 2 received ONLY verbatimPrompt1 (with exact whitespace) — NEVER review, NEVER accompanying commentary!
+		const actorTurn2Texts = (actorSeenMessages[1] ?? []).map(getMessageText).join("\n---\n");
+		expect(actorTurn2Texts).toContain(verbatimPrompt1);
+		expect(actorTurn2Texts).not.toContain("Проверен `app.mjs`");
+		expect(actorTurn2Texts).not.toContain("Accompanying Critic text");
+
+		// Actor Iteration 3 received ONLY verbatimPrompt2 — still zero review notes or commentary in Actor LLM context!
+		const actorTurn3Texts = (actorSeenMessages[2] ?? []).map(getMessageText).join("\n---\n");
+		expect(actorTurn3Texts).toContain(verbatimPrompt2);
+		expect(actorTurn3Texts).not.toContain("Проверен `app.mjs`");
+		expect(actorTurn3Texts).not.toContain("More accompanying Critic chatter");
+
+		// Exactly ONE review entry was emitted (Iteration 1's non-blank review; Iteration 2's whitespace review was omitted),
+		// and TUI mode did NOT duplicate it via ui.notify!
+		expect(appendedReviewEntries).toHaveLength(1);
+		expect(getReviewEntries(reviewHarness.session)).toEqual([
+			{ review: verbatimReview1, iteration: 1 },
+		]);
+		expect(tuiNotifications).toEqual([]);
+
+		const reviewRenderer =
+			reviewHarness.session.extensionRunner.getEntryRenderer(REVIEW_ENTRY_TYPE);
+		expect(reviewRenderer).toBeDefined();
+		const renderedReview = reviewRenderer?.(
+			appendedReviewEntries[0] as never,
+			{ expanded: false, keyText: (k) => k, keyHint: (k, d) => `${k}:${d}` },
+			mockTheme as never,
+		);
+		const renderedReviewText = renderedReview?.render(80).join("\n") ?? "";
+		expect(renderedReviewText).toContain("[Critic review #1]");
+		expect(renderedReviewText).toContain(verbatimReview1);
+		expect(renderedReviewText).not.toContain("Accompanying Critic text");
+
+		// Verify Critic's own persisted session file keeps the submit_followup tool call in ordinary history,
+		// and zero sidecar markdown/report files were written to cwd!
+		const stateEntry = reviewHarness.session.sessionManager
+			.getEntries()
+			.find((e) => e.type === "custom" && e.customType === STATE_ENTRY_TYPE);
+		const criticSessionPath =
+			stateEntry?.type === "custom"
+				? (stateEntry.data as { criticSessionFile?: string }).criticSessionFile
+				: undefined;
+		expect(criticSessionPath).toBeDefined();
+		expect(existsSync(criticSessionPath ?? "")).toBe(true);
+		const criticSessionRaw = readFileSync(criticSessionPath ?? "", "utf-8");
+		expect(criticSessionRaw).toContain(SUBMIT_FOLLOWUP_TOOL_NAME);
+		expect(criticSessionRaw).toContain("Проверен `app.mjs`");
+
+		// 2. Critique framing (`followupFraming: "critique"`) + initial task formulation (`formulateTaskWithCritic: true`)
+		const formulateCritiqueHarness = await createHarness({
+			cwd,
+			config: {
+				formulateTaskWithCritic: true,
+				followupFraming: "critique",
+				actorLanguage: "en",
+				criticLanguage: "ru",
+			},
+		});
+		await formulateCritiqueHarness.session.bindExtensions({
+			mode: "tui",
+			uiContext: {
+				notify: () => {},
+				setStatus: () => {},
+				setWorkingMessage: () => {},
+				theme: mockTheme,
+			} as never,
+		});
+
+		const fcActorMessages: Message[][] = [];
+		formulateCritiqueHarness.actorFaux.setResponses([
+			(ctx) => {
+				fcActorMessages.push([...ctx.messages]);
+				return fauxAssistantMessage("Initial implementation from formulated task.");
+			},
+			(ctx) => {
+				fcActorMessages.push([...ctx.messages]);
+				return fauxAssistantMessage("Refined implementation after critique.");
+			},
+		]);
+
+		formulateCritiqueHarness.criticFaux.setResponses([
+			// Formulate step: uses submit_followup with prompt + review + accompanying text
+			() =>
+				fauxAssistantMessage([
+					fauxText("Formulation commentary that must not reach Actor."),
+					fauxToolCall(SUBMIT_FOLLOWUP_TOOL_NAME, {
+						prompt: "Export ` greet(name) ` from `app.mjs`.",
+						review: "Сформулирована начальная задача по экспорту `greet`.",
+					}),
+				]),
+			// Review step: uses submit_followup without review -> framed with `# Agent critique`
+			() =>
+				fauxAssistantMessage([
+					fauxToolCall(SUBMIT_FOLLOWUP_TOOL_NAME, {
+						prompt: "Trim empty `name` in `greet(name)`.",
+					}),
+				]),
+			// Finish step
+			() => fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Готово." })]),
+		]);
+
+		await formulateCritiqueHarness.session.prompt("добавь функцию приветствия");
+
+		// Actor Turn 1 received ONLY formulated prompt + one-time English instruction (no review note, no commentary)
+		const fcFirstUserMsg = (fcActorMessages[0] ?? []).find((m) => m.role === "user");
+		expect(fcFirstUserMsg).toBeDefined();
+		expect(getMessageText(fcFirstUserMsg as Message)).toBe(
+			"Export ` greet(name) ` from `app.mjs`.\n\nRespond in English.",
+		);
+		// Actor Turn 2 received `# Agent critique\nTrim empty \`name\` in \`greet(name)\`.` and still zero review notes
+		const fcTurn2All = (fcActorMessages[1] ?? []).map(getMessageText).join("\n---\n");
+		expect(fcTurn2All).toContain("# Agent critique\nTrim empty `name` in `greet(name)`.");
+		expect(fcTurn2All).not.toContain("Сформулирована начальная задача");
+		expect(fcTurn2All).not.toContain("Formulation commentary");
+
+		// Review entry recorded ONLY for step 1 (step 2 omitted `review`)
+		expect(getReviewEntries(formulateCritiqueHarness.session)).toEqual([
+			{ review: "Сформулирована начальная задача по экспорту `greet`." },
+		]);
+	});
+
+	it("rejects blank prompts, invalid tool schemas, and conflicting multi-tool handoffs while preserving plain-text fallback only when no handoff tool was called", async () => {
+		const stderrSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		try {
+			// 1. Whitespace-only prompt in submit_followup -> terminates Critic turn immediately as inconclusive, does NOT schedule Actor
+			const blankHarness = await createHarness();
+			let blankActorCalls = 0;
+			blankHarness.actorFaux.setResponses([
+				() => {
+					blankActorCalls += 1;
+					return fauxAssistantMessage("Actor step 1.");
+				},
+				() => {
+					blankActorCalls += 1;
+					return fauxAssistantMessage("MUST NOT RUN.");
+				},
+			]);
+			blankHarness.criticFaux.setResponses([
+				() =>
+					fauxAssistantMessage([
+						fauxText("Accompanying text that must NOT become fallback when tool fails!"),
+						fauxToolCall(SUBMIT_FOLLOWUP_TOOL_NAME, {
+							prompt: "   \n\t  ",
+							review: "Note on invalid handoff that must not be displayed.",
+						}),
+					]),
+			]);
+
+			await blankHarness.session.prompt("Run task with blank followup prompt");
+			expect(blankActorCalls).toBe(1);
+			expect(getReviewEntries(blankHarness.session)).toEqual([]);
+			expect(getCompletionMessages(blankHarness.session)).toEqual([]);
+			const blankStates = blankHarness.session.sessionManager
+				.getEntries()
+				.filter((e) => e.type === "custom" && e.customType === STATE_ENTRY_TYPE);
+			const blankData = (
+				blankStates[blankStates.length - 1] as {
+					data?: { lastOutcome?: string; lastError?: string };
+				}
+			).data;
+			expect(blankData?.lastOutcome).toBe("inconclusive");
+			expect(blankData?.lastError).toContain("blank prompt");
+
+			// 2. Schema-invalid submit_followup({}) followed by plain text -> must NOT fall back to plain text!
+			const schemaHarness = await createHarness({ config: { formulateTaskWithCritic: true } });
+			let schemaActorCalls = 0;
+			schemaHarness.actorFaux.setResponses([
+				() => {
+					schemaActorCalls += 1;
+					return fauxAssistantMessage("MUST NOT RUN.");
+				},
+			]);
+			schemaHarness.criticFaux.setResponses([
+				() => fauxAssistantMessage([fauxToolCall(SUBMIT_FOLLOWUP_TOOL_NAME, {})]),
+				() => fauxAssistantMessage("Plain text after failed submit_followup must NOT reach Actor."),
+			]);
+
+			await schemaHarness.session.prompt("Formulate with missing prompt field");
+			expect(schemaActorCalls).toBe(0);
+			expect(getReviewEntries(schemaHarness.session)).toEqual([]);
+			expect(getCompletionMessages(schemaHarness.session)).toEqual([]);
+			const schemaStates = schemaHarness.session.sessionManager
+				.getEntries()
+				.filter((e) => e.type === "custom" && e.customType === STATE_ENTRY_TYPE);
+			const schemaData = (
+				schemaStates[schemaStates.length - 1] as { data?: { lastOutcome?: string } }
+			).data;
+			expect(schemaData?.lastOutcome).toBe("inconclusive");
+
+			// 3. Conflicting multi-handoff in the same turn (submit_followup + finish_task) -> inconclusive, neither schedules Actor nor finishes
+			const conflictHarness = await createHarness();
+			let conflictActorCalls = 0;
+			conflictHarness.actorFaux.setResponses([
+				() => {
+					conflictActorCalls += 1;
+					return fauxAssistantMessage("Actor initial output.");
+				},
+				() => {
+					conflictActorCalls += 1;
+					return fauxAssistantMessage("MUST NOT RUN.");
+				},
+			]);
+			conflictHarness.criticFaux.setResponses([
+				() =>
+					fauxAssistantMessage([
+						fauxToolCall(SUBMIT_FOLLOWUP_TOOL_NAME, { prompt: "Do more work." }),
+						fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Already done." }),
+					]),
+			]);
+
+			await conflictHarness.session.prompt("Run conflicting handoff test");
+			expect(conflictActorCalls).toBe(1);
+			expect(getReviewEntries(conflictHarness.session)).toEqual([]);
+			expect(getCompletionMessages(conflictHarness.session)).toEqual([]);
+			const conflictStates = conflictHarness.session.sessionManager
+				.getEntries()
+				.filter((e) => e.type === "custom" && e.customType === STATE_ENTRY_TYPE);
+			const conflictData = (
+				conflictStates[conflictStates.length - 1] as {
+					data?: { lastOutcome?: string; lastError?: string };
+				}
+			).data;
+			expect(conflictData?.lastOutcome).toBe("inconclusive");
+			expect(conflictData?.lastError).toContain("multiple handoff tools");
+
+			// 4. Plain-text fallback when NO handoff tool was called: never infers finish_task or submit_followup sections from Markdown headings/delimiters
+			const fallbackHarness = await createHarness();
+			const fallbackActorTurns: string[][] = [];
+			const markdownLookingPlainText =
+				"# finish_task\n---\n# review\nLooks close.\n---\n# prompt\nHandle negative numbers.";
+			fallbackHarness.actorFaux.setResponses([
+				(ctx) => {
+					fallbackActorTurns.push(getUserMessages(ctx));
+					return fauxAssistantMessage("Step 1.");
+				},
+				(ctx) => {
+					fallbackActorTurns.push(getUserMessages(ctx));
+					return fauxAssistantMessage("Step 2.");
+				},
+			]);
+			fallbackHarness.criticFaux.setResponses([
+				() => fauxAssistantMessage(markdownLookingPlainText),
+				() => fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, {})]),
+			]);
+
+			await fallbackHarness.session.prompt("Implement abs()");
+			expect(fallbackActorTurns).toHaveLength(2);
+			// Plain-text fallback passed the entire text verbatim without parsing headings or falsely finishing
+			expect(fallbackActorTurns[1]?.[1]).toBe(markdownLookingPlainText);
+			expect(getReviewEntries(fallbackHarness.session)).toEqual([]);
+			expect(getCompletionMessages(fallbackHarness.session)).toEqual(["Task finished."]);
+		} finally {
+			stderrSpy.mockRestore();
+		}
+	});
+
+	it("preserves abort and error non-scheduling and non-success guarantees when submit_followup is configured", async () => {
+		const stderrSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		try {
+			const harness = await createHarness();
+			let actorCalls = 0;
+
+			harness.actorFaux.setResponses([
+				() => {
+					actorCalls += 1;
+					return fauxAssistantMessage("Actor turn 1.");
+				},
+				() => {
+					actorCalls += 1;
+					return fauxAssistantMessage("MUST NOT RUN AFTER ABORT/ERROR.");
+				},
+			]);
+
+			// Critic aborts via `/actor-critic off` mid-review right as Critic inspects workspace before handoff
+			harness.criticFaux.setResponses([
+				() =>
+					fauxAssistantMessage(
+						[
+							fauxToolCall(SUBMIT_FOLLOWUP_TOOL_NAME, {
+								prompt: "Should not schedule on error",
+								review: "Should not display on error",
+							}),
+						],
+						{ stopReason: "error", errorMessage: "Simulated stream disconnect" },
+					),
+			]);
+
+			await harness.session.prompt("Task with errored Critic turn");
+
+			expect(actorCalls).toBe(1);
+			expect(getReviewEntries(harness.session)).toEqual([]);
+			expect(getCompletionMessages(harness.session)).toEqual([]);
+			const states = harness.session.sessionManager
+				.getEntries()
+				.filter((e) => e.type === "custom" && e.customType === STATE_ENTRY_TYPE);
+			const lastState = (
+				states[states.length - 1] as { data?: { lastOutcome?: string; lastError?: string } }
+			).data;
+			expect(lastState?.lastOutcome).toBe("error");
+			expect(lastState?.lastError).toContain("Simulated stream disconnect");
+		} finally {
+			stderrSpy.mockRestore();
+		}
+	});
+
+	it("delivers submit_followup review notes on stderr and routes only prompt to Actor in real pi -p print mode across review and --formulate-task", () => {
+		const extensionPath = resolve(import.meta.dirname, "../src/index.ts");
+		const piCliJs = resolve(
+			import.meta.dirname,
+			"../node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+		);
+		const nodeBinDir = dirname(process.execPath);
+		const workDir = makeTempDir("pi-ac-print-handoff-");
+		const agentDir = makeTempDir("pi-ac-print-handoff-agent-");
+		const actorSeenLog = join(workDir, "actor-seen.json");
+		const mockProviderExt = join(workDir, "mock-handoff-provider.ts");
+
+		writeFileSync(
+			mockProviderExt,
+			`
+import { writeFileSync } from "node:fs";
+import { fauxProvider, fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+export default function (pi: ExtensionAPI): void {
+	const seen: string[][] = [];
+	const actor = fauxProvider({
+		provider: "faux-print-handoff-actor",
+		models: [{ id: "actor-v1", name: "Print Handoff Actor" }],
+	});
+	actor.setResponses([
+		(ctx) => {
+			seen.push(ctx.messages.map((m) => typeof m.content === "string" ? m.content : JSON.stringify(m.content)));
+			writeFileSync(${JSON.stringify(actorSeenLog)}, JSON.stringify(seen), "utf-8");
+			return fauxAssistantMessage("Actor step 1 stdout.");
+		},
+		(ctx) => {
+			seen.push(ctx.messages.map((m) => typeof m.content === "string" ? m.content : JSON.stringify(m.content)));
+			writeFileSync(${JSON.stringify(actorSeenLog)}, JSON.stringify(seen), "utf-8");
+			return fauxAssistantMessage("Actor final stdout.");
+		},
+	]);
+	pi.registerProvider(actor.provider);
+
+	const criticReview = fauxProvider({
+		provider: "faux-print-handoff-critic",
+		models: [{ id: "critic-v1", name: "Print Handoff Critic" }],
+	});
+	criticReview.setResponses([
+		fauxAssistantMessage([
+			fauxText("Internal Critic commentary that must never appear on stdout/stderr or Actor context."),
+			fauxToolCall("submit_followup", {
+				prompt: "Handle empty input in parse().",
+				review: "Checked step 1: empty input throws.",
+			}),
+		]),
+		fauxAssistantMessage([
+			fauxToolCall("finish_task", { summary: "Verified parse() handles empty input." }),
+		]),
+	]);
+	pi.registerProvider(criticReview.provider);
+
+	const criticFormulate = fauxProvider({
+		provider: "faux-print-formulate-critic",
+		models: [{ id: "critic-v1", name: "Print Formulate Critic" }],
+	});
+	criticFormulate.setResponses([
+		fauxAssistantMessage([
+			fauxText("Formulation chatter to ignore."),
+			fauxToolCall("submit_followup", {
+				prompt: "Implement parse() in parser.js.",
+				review: "Formulated parser task from query.",
+			}),
+		]),
+		fauxAssistantMessage([
+			fauxToolCall("submit_followup", {
+				prompt: "Add null guard to parse().",
+			}),
+		]),
+		fauxAssistantMessage([
+			fauxToolCall("finish_task", { summary: "Parser task complete." }),
+		]),
+	]);
+	pi.registerProvider(criticFormulate.provider);
+}
+`,
+			"utf-8",
+		);
+
+		const baseArgs = [
+			piCliJs,
+			"-p",
+			"--no-session",
+			"--no-extensions",
+			"--no-skills",
+			"--no-prompt-templates",
+			"--no-themes",
+			"--no-context-files",
+			"--agent-dir",
+			agentDir,
+			"-e",
+			mockProviderExt,
+			"-e",
+			extensionPath,
+			"--model",
+			"faux-print-handoff-actor/actor-v1",
+		];
+
+		const env = {
+			...process.env,
+			PATH: `${nodeBinDir}:${process.env["PATH"] ?? ""}`,
+			PI_OFFLINE: "1",
+		};
+
+		// 1. Standard review in `pi -p`
+		const reviewRun = spawnSync(
+			process.execPath,
+			[...baseArgs, "--critic-model", "faux-print-handoff-critic/critic-v1", "Build parse()"],
+			{
+				cwd: workDir,
+				encoding: "utf-8",
+				env,
+				timeout: 20_000,
+			},
+		);
+		expect(reviewRun.status).toBe(0);
+		expect(reviewRun.stdout.trim()).toBe("Actor final stdout.");
+		expect(reviewRun.stdout).not.toContain("Checked step 1");
+		expect(reviewRun.stderr.trim().split("\n")).toEqual([
+			"[Critic review] Checked step 1: empty input throws.",
+			"[Critic] Verified parse() handles empty input.",
+		]);
+		expect(reviewRun.stderr).not.toContain("Internal Critic commentary");
+
+		const reviewActorSeen = JSON.parse(readFileSync(actorSeenLog, "utf-8")) as string[][];
+		const reviewActorFlat = JSON.stringify(reviewActorSeen);
+		expect(reviewActorFlat).toContain("Handle empty input in parse().");
+		expect(reviewActorFlat).not.toContain("Checked step 1: empty input throws.");
+		expect(reviewActorFlat).not.toContain("Internal Critic commentary");
+
+		// 2. Initial task formulation + follow-up without review note in `pi -p` (`--formulate-task --followup-framing critique`)
+		const formulateRun = spawnSync(
+			process.execPath,
+			[
+				...baseArgs,
+				"--critic-model",
+				"faux-print-formulate-critic/critic-v1",
+				"--followup-framing",
+				"critique",
+				"--formulate-task",
+				"--",
+				"build parser",
+			],
+			{
+				cwd: workDir,
+				encoding: "utf-8",
+				env,
+				timeout: 20_000,
+			},
+		);
+		expect(formulateRun.status).toBe(0);
+		expect(formulateRun.stdout.trim()).toBe("Actor final stdout.");
+		// Step 1 had review note; step 2 omitted review note -> stderr has exactly ONE `[Critic review]` line and ONE `[Critic]` completion line!
+		expect(formulateRun.stderr.trim().split("\n")).toEqual([
+			"[Critic review] Formulated parser task from query.",
+			"[Critic] Parser task complete.",
+		]);
+		expect(formulateRun.stderr).not.toContain("Formulation chatter");
+
+		const formulateActorSeen = JSON.parse(readFileSync(actorSeenLog, "utf-8")) as string[][];
+		const formulateActorFlat = formulateActorSeen.flat().join("\n");
+		expect(formulateActorFlat).toContain("Implement parse() in parser.js.");
+		expect(formulateActorFlat).toContain("# Agent critique\\nAdd null guard to parse().");
+		expect(formulateActorFlat).not.toContain("Formulated parser task from query.");
+		expect(formulateActorFlat).not.toContain("Formulation chatter");
 	});
 });

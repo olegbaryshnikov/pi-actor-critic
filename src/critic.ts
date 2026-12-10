@@ -17,7 +17,11 @@ import {
 	getAgentDir,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { type ActorCriticConfig, FINISH_TASK_TOOL_NAME } from "./config.ts";
+import {
+	type ActorCriticConfig,
+	FINISH_TASK_TOOL_NAME,
+	SUBMIT_FOLLOWUP_TOOL_NAME,
+} from "./config.ts";
 import { extractAssistantText } from "./prompts.ts";
 
 export type CriticDecision =
@@ -28,6 +32,8 @@ export type CriticDecision =
 	| {
 			readonly kind: "followup";
 			readonly followUp: string;
+			readonly review?: string | undefined;
+			readonly source?: "tool" | "plain_text" | undefined;
 	  }
 	| {
 			readonly kind: "inconclusive";
@@ -43,10 +49,42 @@ export interface CriticRunnerOptions {
 	readonly agentDir?: string | undefined;
 }
 
+interface SubmitFollowupDetails {
+	readonly accepted: boolean;
+	readonly prompt?: string | undefined;
+	readonly review?: string | undefined;
+}
+
 interface FinishTaskDetails {
 	readonly finished: true;
 	readonly summary?: string | undefined;
 }
+
+type RecordedHandoff =
+	| {
+			readonly kind: "followup";
+			readonly prompt: string;
+			readonly review?: string | undefined;
+	  }
+	| {
+			readonly kind: "finished";
+			readonly summary?: string | undefined;
+	  }
+	| {
+			readonly kind: "invalid";
+			readonly reason: string;
+	  };
+
+const submitFollowupSchema = Type.Object({
+	prompt: Type.String({
+		description: "Exact next instruction or task for the other coding agent",
+	}),
+	review: Type.Optional(
+		Type.String({
+			description: "Optional concise review notes, findings, or verification evidence for the user",
+		}),
+	),
+});
 
 const finishTaskSchema = Type.Object({
 	summary: Type.Optional(
@@ -133,8 +171,8 @@ export class CriticRunner {
 	#restoredSessionFile: string | undefined;
 	#hasStartedDialog = false;
 	#isRunningTurn = false;
-	#taskFinishedInTurn = false;
-	#finishSummary: string | undefined;
+	#abortRequestedInTurn = false;
+	#handoffCallsInTurn: RecordedHandoff[] = [];
 
 	public constructor(options?: CriticRunnerOptions) {
 		this.#explicitModelRuntime = options?.modelRuntime;
@@ -176,6 +214,9 @@ export class CriticRunner {
 	}
 
 	public async abort(): Promise<void> {
+		if (this.#isRunningTurn) {
+			this.#abortRequestedInTurn = true;
+		}
 		if (this.#session !== undefined && this.#isRunningTurn) {
 			await this.#session.abort();
 		}
@@ -189,21 +230,91 @@ export class CriticRunner {
 		this.#restoredSessionFile = undefined;
 		this.#hasStartedDialog = false;
 		this.#isRunningTurn = false;
-		this.#taskFinishedInTurn = false;
-		this.#finishSummary = undefined;
+		this.#abortRequestedInTurn = false;
+		this.#handoffCallsInTurn = [];
+	}
+
+	#createSubmitFollowupTool(): ToolDefinition<typeof submitFollowupSchema, SubmitFollowupDetails> {
+		return defineTool<typeof submitFollowupSchema, SubmitFollowupDetails>({
+			name: SUBMIT_FOLLOWUP_TOOL_NAME,
+			label: "Submit Follow-Up",
+			description:
+				"Send the next instruction or task to the other coding agent and optionally record concise review notes for the user.",
+			promptSnippet:
+				"Send the next instruction to the other agent via prompt (optional review notes in review)",
+			parameters: submitFollowupSchema,
+			execute: async (_toolCallId, params, signal) => {
+				if (signal?.aborted === true || this.#abortRequestedInTurn) {
+					return {
+						content: [{ type: "text", text: "Aborted." }],
+						details: { accepted: false },
+						terminate: true,
+					};
+				}
+
+				if (params.prompt.trim().length === 0) {
+					this.#handoffCallsInTurn.push({
+						kind: "invalid",
+						reason: `Critic called ${SUBMIT_FOLLOWUP_TOOL_NAME} with a blank prompt.`,
+					});
+					return {
+						content: [
+							{
+								type: "text",
+								text: `Invalid ${SUBMIT_FOLLOWUP_TOOL_NAME} call: prompt must be non-blank.`,
+							},
+						],
+						details: { accepted: false },
+						terminate: true,
+					};
+				}
+
+				const review =
+					params.review !== undefined && params.review.trim().length > 0
+						? params.review
+						: undefined;
+				this.#handoffCallsInTurn.push({
+					kind: "followup",
+					prompt: params.prompt,
+					...(review !== undefined ? { review } : {}),
+				});
+				return {
+					content: [{ type: "text", text: "Follow-up submitted for the other agent." }],
+					details: {
+						accepted: true,
+						prompt: params.prompt,
+						...(review !== undefined ? { review } : {}),
+					},
+					terminate: true,
+				};
+			},
+		});
 	}
 
 	#createFinishTaskTool(): ToolDefinition<typeof finishTaskSchema, FinishTaskDetails> {
-		return defineTool({
+		return defineTool<typeof finishTaskSchema, FinishTaskDetails>({
 			name: FINISH_TASK_TOOL_NAME,
 			label: "Finish Task",
 			description:
 				"Conclude the Actor-Critic loop when the implementation completely and accurately satisfies the task.",
 			promptSnippet: "Conclude the task when implementation is verified complete",
 			parameters: finishTaskSchema,
-			execute: async (_toolCallId, params) => {
-				this.#taskFinishedInTurn = true;
-				this.#finishSummary = params.summary;
+			execute: async (_toolCallId, params, signal) => {
+				if (signal?.aborted === true || this.#abortRequestedInTurn) {
+					return {
+						content: [{ type: "text", text: "Aborted." }],
+						details: { finished: true },
+						terminate: true,
+					};
+				}
+				const summary =
+					params.summary !== undefined && params.summary.trim().length > 0
+						? params.summary
+						: undefined;
+				this.#handoffCallsInTurn.push({
+					kind: "finished",
+					...(summary !== undefined ? { summary } : {}),
+				});
 				return {
 					content: [{ type: "text", text: "Task marked as finished." }],
 					details: {
@@ -216,17 +327,37 @@ export class CriticRunner {
 		});
 	}
 
-	#readFinishedDecision(): CriticDecision | undefined {
-		if (!this.#taskFinishedInTurn) {
+	#readHandoffDecision(): CriticDecision | undefined {
+		if (this.#handoffCallsInTurn.length === 0) {
 			return undefined;
 		}
-		const summary =
-			this.#finishSummary !== undefined && this.#finishSummary.trim().length > 0
-				? this.#finishSummary
-				: undefined;
+		if (this.#handoffCallsInTurn.length > 1) {
+			return {
+				kind: "inconclusive",
+				reason: `Critic invoked multiple handoff tools (${SUBMIT_FOLLOWUP_TOOL_NAME}/${FINISH_TASK_TOOL_NAME}) in the same turn.`,
+			};
+		}
+		const call = this.#handoffCallsInTurn[0];
+		if (call === undefined) {
+			return undefined;
+		}
+		if (call.kind === "invalid") {
+			return {
+				kind: "inconclusive",
+				reason: call.reason,
+			};
+		}
+		if (call.kind === "finished") {
+			return {
+				kind: "finished",
+				...(call.summary !== undefined ? { summary: call.summary } : {}),
+			};
+		}
 		return {
-			kind: "finished",
-			...(summary !== undefined ? { summary } : {}),
+			kind: "followup",
+			followUp: call.prompt,
+			...(call.review !== undefined ? { review: call.review } : {}),
+			source: "tool",
 		};
 	}
 
@@ -234,7 +365,9 @@ export class CriticRunner {
 		const targetModel = resolveCriticModel(ctx, config.criticModel);
 		const targetThinking: ThinkingLevel | undefined =
 			config.criticThinkingLevel ?? ctx.thinkingLevel;
-		const desiredTools = [...new Set([...config.criticTools, FINISH_TASK_TOOL_NAME])];
+		const desiredTools = [
+			...new Set([...config.criticTools, SUBMIT_FOLLOWUP_TOOL_NAME, FINISH_TASK_TOOL_NAME]),
+		];
 
 		if (this.#session !== undefined) {
 			if (
@@ -277,6 +410,7 @@ export class CriticRunner {
 			sessionManager = SessionManager.inMemory(ctx.cwd);
 		}
 
+		const submitFollowupTool = this.#createSubmitFollowupTool();
 		const finishTool = this.#createFinishTaskTool();
 		const { session } = await createAgentSession({
 			cwd: ctx.cwd,
@@ -285,7 +419,10 @@ export class CriticRunner {
 			...(targetModel !== undefined ? { model: targetModel } : {}),
 			...(targetThinking !== undefined ? { thinkingLevel: targetThinking } : {}),
 			tools: desiredTools,
-			customTools: [finishTool as unknown as ToolDefinition],
+			customTools: [
+				submitFollowupTool as unknown as ToolDefinition,
+				finishTool as unknown as ToolDefinition,
+			],
 			resourceLoader,
 			sessionManager,
 			settingsManager,
@@ -317,8 +454,8 @@ export class CriticRunner {
 		}
 
 		const startIndex = session.messages.length;
-		this.#taskFinishedInTurn = false;
-		this.#finishSummary = undefined;
+		this.#abortRequestedInTurn = false;
+		this.#handoffCallsInTurn = [];
 		this.#isRunningTurn = true;
 
 		const unsubscribe = session.subscribe((event) => {
@@ -361,10 +498,31 @@ export class CriticRunner {
 		}
 		this.#restoredSessionFile = session.sessionFile;
 
+		if (this.#abortRequestedInTurn) {
+			return {
+				kind: "aborted_or_error",
+				reason: "Critic turn was aborted.",
+			};
+		}
+
+		const turnMessages = session.messages.slice(startIndex);
 		const turnAssistants: AssistantMessage[] = [];
-		for (const msg of session.messages.slice(startIndex)) {
+		let failedHandoffToolError: string | undefined;
+		for (const msg of turnMessages) {
 			if (msg.role === "assistant") {
 				turnAssistants.push(msg);
+			} else if (
+				msg.role === "toolResult" &&
+				msg.isError === true &&
+				(msg.toolName === SUBMIT_FOLLOWUP_TOOL_NAME || msg.toolName === FINISH_TASK_TOOL_NAME)
+			) {
+				const errText = msg.content
+					.filter((block): block is { type: "text"; text: string } => block.type === "text")
+					.map((block) => block.text)
+					.join("\n")
+					.trim();
+				failedHandoffToolError =
+					errText.length > 0 ? errText : `Critic called ${msg.toolName} with invalid arguments.`;
 			}
 		}
 
@@ -379,15 +537,22 @@ export class CriticRunner {
 			};
 		}
 
-		const finished = this.#readFinishedDecision();
-		if (finished !== undefined) {
-			return finished;
+		const handoff = this.#readHandoffDecision();
+		if (handoff !== undefined) {
+			return handoff;
+		}
+
+		if (failedHandoffToolError !== undefined) {
+			return {
+				kind: "inconclusive",
+				reason: failedHandoffToolError,
+			};
 		}
 
 		if (lastAssistant === undefined) {
 			return {
 				kind: "inconclusive",
-				reason: `Critic produced no assistant response without calling ${FINISH_TASK_TOOL_NAME}.`,
+				reason: `Critic produced no assistant response without calling ${SUBMIT_FOLLOWUP_TOOL_NAME} or ${FINISH_TASK_TOOL_NAME}.`,
 			};
 		}
 
@@ -395,13 +560,14 @@ export class CriticRunner {
 		if (finalText.trim().length === 0) {
 			return {
 				kind: "inconclusive",
-				reason: `Critic produced empty output without calling ${FINISH_TASK_TOOL_NAME}.`,
+				reason: `Critic produced empty output without calling ${SUBMIT_FOLLOWUP_TOOL_NAME} or ${FINISH_TASK_TOOL_NAME}.`,
 			};
 		}
 
 		return {
 			kind: "followup",
 			followUp: finalText,
+			source: "plain_text",
 		};
 	}
 }

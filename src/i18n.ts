@@ -5,6 +5,7 @@ import {
 	validatePromptTemplate,
 } from "./templates.ts";
 
+export const SUBMIT_FOLLOWUP_TOOL_NAME = "submit_followup";
 export const FINISH_TASK_TOOL_NAME = "finish_task";
 
 export const SUPPORTED_LOCALES = [
@@ -33,6 +34,7 @@ export interface LocalePromptsSubset {
 	readonly formulateFollowup: string;
 	readonly clarification: string;
 	readonly critique: string;
+	readonly handoffInstruction: string;
 	readonly clarityInstruction: string;
 	readonly completionInstruction: string;
 	readonly actorLanguageInstruction: string | undefined;
@@ -53,6 +55,7 @@ export interface LocalePromptsSubset {
 
 export interface LocaleMessages {
 	readonly languageLabel: string;
+	readonly handoffInstruction: string;
 	readonly clarityInstruction: string;
 	readonly completionInstruction: string;
 	readonly taskHeader: string;
@@ -66,9 +69,22 @@ export interface LocaleMessages {
 	readonly emptyOutputPlaceholder: string;
 	readonly taskFinishedNote: string;
 	readonly respondInLanguage: string;
+	readonly criticRespondInLanguage: string;
 	readonly actorFacingLanguageTemplate: string;
 	readonly mixedLanguageTemplate: string;
 }
+
+const HANDOFF_EN = `Use ${SUBMIT_FOLLOWUP_TOOL_NAME} for the other agent's next instruction; put optional review notes in review.`;
+const HANDOFF_RU = `Используй ${SUBMIT_FOLLOWUP_TOOL_NAME} для следующей инструкции другому агенту; необязательные заметки ревью передавай в review.`;
+const HANDOFF_ZH_CN = `使用 ${SUBMIT_FOLLOWUP_TOOL_NAME} 发送给另一个代理的下一条指令；可选的评审说明放在 review 中。`;
+const HANDOFF_ES = `Usa ${SUBMIT_FOLLOWUP_TOOL_NAME} para la siguiente instrucción del otro agente; pon las notas de revisión opcionales en review.`;
+const HANDOFF_PT = `Use ${SUBMIT_FOLLOWUP_TOOL_NAME} para a próxima instrução do outro agente; coloque notas opcionais de revisão em review.`;
+const HANDOFF_FR = `Utilise ${SUBMIT_FOLLOWUP_TOOL_NAME} pour la prochaine instruction destinée à l'autre agent ; place les notes de revue facultatives dans review.`;
+const HANDOFF_DE = `Verwende ${SUBMIT_FOLLOWUP_TOOL_NAME} für die nächste Anweisung an den anderen Agenten; schreibe optionale Review-Notizen in review.`;
+const HANDOFF_JA = `別のエージェントへの次の指示には ${SUBMIT_FOLLOWUP_TOOL_NAME} を使用し、任意のレビューメモは review に入れてください。`;
+const HANDOFF_KO = `다른 에이전트에게 줄 다음 지시에는 ${SUBMIT_FOLLOWUP_TOOL_NAME}을 사용하고, 선택적인 리뷰 메모는 review에 넣으세요.`;
+const HANDOFF_AR = `استخدم ${SUBMIT_FOLLOWUP_TOOL_NAME} للتعليمة التالية الموجهة للوكيل الآخر، وضع ملاحظات المراجعة الاختيارية في review.`;
+const HANDOFF_HI = `दूसरे एजेंट के अगले निर्देश के लिए ${SUBMIT_FOLLOWUP_TOOL_NAME} का उपयोग करें; वैकल्पिक समीक्षा टिप्पणियाँ review में रखें।`;
 
 const CLARITY_EN = "Keep it clear, but simplify as possible.";
 const CLARITY_RU = "Пиши ясно, но максимально просто.";
@@ -95,47 +111,50 @@ const COMPLETION_AR = `عند اكتمال المهمة، استدعِ ${FINISH_
 const COMPLETION_HI = `जब कार्य पूरा हो जाए, तो summary में एक संक्षिप्त समापन संदेश के साथ ${FINISH_TASK_TOOL_NAME} कॉल करें।`;
 
 const CRITIC_TASK_TEMPLATES: Readonly<Record<SupportedLocale, string>> = {
-	en: `You are in the same working dir. Verify implementation correctness and write a follow-up, or call ${FINISH_TASK_TOOL_NAME} when the task is finished. {{clarityInstruction}} {{completionInstruction}}`,
-	ru: `Ты в той же рабочей директории. Проверь корректность реализации и напиши следующее сообщение, или вызови ${FINISH_TASK_TOOL_NAME}, когда задача завершена. {{clarityInstruction}} {{completionInstruction}}`,
-	"zh-CN": `你在同一个工作目录中。验证实现的正确性并编写后续提示，或在任务完成时调用 ${FINISH_TASK_TOOL_NAME}。{{clarityInstruction}}{{completionInstruction}}`,
-	es: `Estás en el mismo directorio de trabajo. Verifica la corrección de la implementación y escribe un mensaje de seguimiento, o llama a ${FINISH_TASK_TOOL_NAME} cuando la tarea esté terminada. {{clarityInstruction}} {{completionInstruction}}`,
-	pt: `Você está no mesmo diretório de trabalho. Verifique a correção da implementação e escreva uma mensagem de acompanhamento, ou chame ${FINISH_TASK_TOOL_NAME} quando a tarefa estiver concluída. {{clarityInstruction}} {{completionInstruction}}`,
-	fr: `Tu es dans le même répertoire de travail. Vérifie l'exactitude de l'implémentation et rédige un message de suivi, ou appelle ${FINISH_TASK_TOOL_NAME} lorsque la tâche est terminée. {{clarityInstruction}} {{completionInstruction}}`,
-	de: `Du befindest dich im selben Arbeitsverzeichnis. Überprüfe die Korrektheit der Implementierung und schreibe eine Folgeanweisung, oder rufe ${FINISH_TASK_TOOL_NAME} auf, wenn die Aufgabe abgeschlossen ist. {{clarityInstruction}} {{completionInstruction}}`,
-	ja: `同じ作業ディレクトリにいます。実装の正確性を確認してフォローアップを書くか、タスクが完了していれば ${FINISH_TASK_TOOL_NAME} を呼び出してください。{{clarityInstruction}}{{completionInstruction}}`,
-	ko: `같은 작업 디렉터리에 있습니다. 구현의 정확성을 검증하고 후속 메시지를 작성하거나, 작업이 완료되었으면 ${FINISH_TASK_TOOL_NAME}를 호출하세요. {{clarityInstruction}} {{completionInstruction}}`,
-	ar: `أنت في نفس مجلد العمل. تحقق من صحة التنفيذ واكتب رسالة متابعة، أو استدعِ ${FINISH_TASK_TOOL_NAME} عند اكتمال المهمة. {{clarityInstruction}} {{completionInstruction}}`,
-	hi: `आप उसी कार्यशील निर्देशिका में हैं। कार्यान्वयन की शुद्धता सत्यापित करें और फ़ॉलो-अप लिखें, या कार्य पूरा होने पर ${FINISH_TASK_TOOL_NAME} कॉल करें। {{clarityInstruction}} {{completionInstruction}}`,
+	en: "You are in the same working dir. Verify implementation correctness. {{handoffInstruction}} {{completionInstruction}} {{clarityInstruction}}",
+	ru: "Ты в той же рабочей директории. Проверь корректность реализации. {{handoffInstruction}} {{completionInstruction}} {{clarityInstruction}}",
+	"zh-CN":
+		"你在同一个工作目录中。验证实现的正确性。{{handoffInstruction}}{{completionInstruction}}{{clarityInstruction}}",
+	es: "Estás en el mismo directorio de trabajo. Verifica la corrección de la implementación. {{handoffInstruction}} {{completionInstruction}} {{clarityInstruction}}",
+	pt: "Você está no mesmo diretório de trabalho. Verifique a correção da implementação. {{handoffInstruction}} {{completionInstruction}} {{clarityInstruction}}",
+	fr: "Tu es dans le même répertoire de travail. Vérifie l'exactitude de l'implémentation. {{handoffInstruction}} {{completionInstruction}} {{clarityInstruction}}",
+	de: "Du befindest dich im selben Arbeitsverzeichnis. Überprüfe die Korrektheit der Implementierung. {{handoffInstruction}} {{completionInstruction}} {{clarityInstruction}}",
+	ja: "同じ作業ディレクトリにいます。実装の正確性を確認してください。{{handoffInstruction}}{{completionInstruction}}{{clarityInstruction}}",
+	ko: "같은 작업 디렉터리에 있습니다. 구현의 정확성을 검증하세요. {{handoffInstruction}} {{completionInstruction}} {{clarityInstruction}}",
+	ar: "أنت في نفس مجلد العمل. تحقق من صحة التنفيذ. {{handoffInstruction}} {{completionInstruction}} {{clarityInstruction}}",
+	hi: "आप उसी कार्यशील निर्देशिका में हैं। कार्यान्वयन की शुद्धता सत्यापित करें। {{handoffInstruction}} {{completionInstruction}} {{clarityInstruction}}",
 };
 
 const FORMULATE_TASK_TEMPLATES: Readonly<Record<SupportedLocale, string>> = {
-	en: `You are in the same working dir. Formulate the task for the other coding agent from this query (afterwards verify its output and write follow-ups or call ${FINISH_TASK_TOOL_NAME}), or call ${FINISH_TASK_TOOL_NAME} if nothing needs to be done. {{clarityInstruction}} {{completionInstruction}}`,
-	ru: `Ты в той же рабочей директории. Сформулируй задачу для другого агента по этому запросу (затем проверяй его вывод и пиши следующие сообщения или вызови ${FINISH_TASK_TOOL_NAME}), или вызови ${FINISH_TASK_TOOL_NAME}, если ничего делать не нужно. {{clarityInstruction}} {{completionInstruction}}`,
-	"zh-CN": `你在同一个工作目录中。根据此请求为另一个编码代理制定任务（之后验证其输出并编写后续提示或调用 ${FINISH_TASK_TOOL_NAME}），如果无需执行任何操作则调用 ${FINISH_TASK_TOOL_NAME}。{{clarityInstruction}}{{completionInstruction}}`,
-	es: `Estás en el mismo directorio de trabajo. Formula la tarea para el otro agente de programación a partir de esta consulta (después verifica su salida y escribe seguimientos o llama a ${FINISH_TASK_TOOL_NAME}), o llama a ${FINISH_TASK_TOOL_NAME} si no hay nada que hacer. {{clarityInstruction}} {{completionInstruction}}`,
-	pt: `Você está no mesmo diretório de trabalho. Formule a tarefa para o outro agente de programação a partir desta consulta (depois verifique sua saída e escreva acompanhamentos ou chame ${FINISH_TASK_TOOL_NAME}), ou chame ${FINISH_TASK_TOOL_NAME} se nada precisar ser feito. {{clarityInstruction}} {{completionInstruction}}`,
-	fr: `Tu es dans le même répertoire de travail. Formule la tâche pour l'autre agent de codage à partir de cette requête (puis vérifie sa sortie et rédige des suivis ou appelle ${FINISH_TASK_TOOL_NAME}), ou appelle ${FINISH_TASK_TOOL_NAME} s'il n'y a rien à faire. {{clarityInstruction}} {{completionInstruction}}`,
-	de: `Du befindest dich im selben Arbeitsverzeichnis. Formuliere aus dieser Anfrage die Aufgabe für den anderen Coding-Agenten (überprüfe danach dessen Ausgabe und schreibe Folgeanweisungen oder rufe ${FINISH_TASK_TOOL_NAME} auf), oder rufe ${FINISH_TASK_TOOL_NAME} auf, falls nichts zu tun ist. {{clarityInstruction}} {{completionInstruction}}`,
-	ja: `同じ作業ディレクトリにいます。このクエリから別のコーディングエージェント向けのタスクを作成してください（その後、出力を確認してフォローアップを書くか ${FINISH_TASK_TOOL_NAME} を呼び出してください）。何もする必要がなければ ${FINISH_TASK_TOOL_NAME} を呼び出してください。{{clarityInstruction}}{{completionInstruction}}`,
-	ko: `같은 작업 디렉터리에 있습니다. 이 요청을 바탕으로 다른 코딩 에이전트에게 줄 작업을 구체화하세요(이후 출력을 검증하고 후속 메시지를 작성하거나 ${FINISH_TASK_TOOL_NAME}를 호출하세요). 할 작업이 없다면 ${FINISH_TASK_TOOL_NAME}를 호출하세요. {{clarityInstruction}} {{completionInstruction}}`,
-	ar: `أنت في نفس مجلد العمل. صُغ المهمة لوكيل البرمجة الآخر بناءً على هذا الطلب (ثم تحقق من مخرجاته واكتب رسائل متابعة أو استدعِ ${FINISH_TASK_TOOL_NAME})، أو استدعِ ${FINISH_TASK_TOOL_NAME} إذا لم يكن هناك ما يلزم فعله. {{clarityInstruction}} {{completionInstruction}}`,
-	hi: `आप उसी कार्यशील निर्देशिका में हैं। इस प्रश्न से दूसरे कोडिंग एजेंट के लिए कार्य तैयार करें (इसके बाद उसके आउटपुट को सत्यापित करें और फ़ॉलो-अप लिखें या ${FINISH_TASK_TOOL_NAME} कॉल करें), या यदि कुछ करने की आवश्यकता नहीं है तो ${FINISH_TASK_TOOL_NAME} कॉल करें। {{clarityInstruction}} {{completionInstruction}}`,
+	en: `You are in the same working dir. Formulate the task for the other coding agent from this query (afterwards verify its output), or call ${FINISH_TASK_TOOL_NAME} if nothing needs to be done. {{handoffInstruction}} {{completionInstruction}} {{clarityInstruction}}`,
+	ru: `Ты в той же рабочей директории. Сформулируй задачу для другого агента по этому запросу (затем проверяй его вывод), или вызови ${FINISH_TASK_TOOL_NAME}, если ничего делать не нужно. {{handoffInstruction}} {{completionInstruction}} {{clarityInstruction}}`,
+	"zh-CN": `你在同一个工作目录中。根据此请求为另一个编码代理制定任务（之后验证其输出），如果无需执行任何操作则调用 ${FINISH_TASK_TOOL_NAME}。{{handoffInstruction}}{{completionInstruction}}{{clarityInstruction}}`,
+	es: `Estás en el mismo directorio de trabajo. Formula la tarea para el otro agente de programación a partir de esta consulta (después verifica su salida), o llama a ${FINISH_TASK_TOOL_NAME} si no hay nada que hacer. {{handoffInstruction}} {{completionInstruction}} {{clarityInstruction}}`,
+	pt: `Você está no mesmo diretório de trabalho. Formule a tarefa para o outro agente de programação a partir desta consulta (depois verifique sua saída), ou chame ${FINISH_TASK_TOOL_NAME} se nada precisar ser feito. {{handoffInstruction}} {{completionInstruction}} {{clarityInstruction}}`,
+	fr: `Tu es dans le même répertoire de travail. Formule la tâche pour l'autre agent de codage à partir de cette requête (puis vérifie sa sortie), ou appelle ${FINISH_TASK_TOOL_NAME} s'il n'y a rien à faire. {{handoffInstruction}} {{completionInstruction}} {{clarityInstruction}}`,
+	de: `Du befindest dich im selben Arbeitsverzeichnis. Formuliere aus dieser Anfrage die Aufgabe für den anderen Coding-Agenten (überprüfe danach dessen Ausgabe), oder rufe ${FINISH_TASK_TOOL_NAME} auf, falls nichts zu tun ist. {{handoffInstruction}} {{completionInstruction}} {{clarityInstruction}}`,
+	ja: `同じ作業ディレクトリにいます。このクエリから別のコーディングエージェント向けのタスクを作成してください（その後、出力を確認してください）。何もする必要がなければ ${FINISH_TASK_TOOL_NAME} を呼び出してください。{{handoffInstruction}}{{completionInstruction}}{{clarityInstruction}}`,
+	ko: `같은 작업 디렉터리에 있습니다. 이 요청을 바탕으로 다른 코딩 에이전트에게 줄 작업을 구체화하세요(이후 출력을 검증하세요). 할 작업이 없다면 ${FINISH_TASK_TOOL_NAME}를 호출하세요. {{handoffInstruction}} {{completionInstruction}} {{clarityInstruction}}`,
+	ar: `أنت في نفس مجلد العمل. صُغ المهمة لوكيل البرمجة الآخر بناءً على هذا الطلب (ثم تحقق من مخرجاته)، أو استدعِ ${FINISH_TASK_TOOL_NAME} إذا لم يكن هناك ما يلزم فعله. {{handoffInstruction}} {{completionInstruction}} {{clarityInstruction}}`,
+	hi: `आप उसी कार्यशील निर्देशिका में हैं। इस प्रश्न से दूसरे कोडिंग एजेंट के लिए कार्य तैयार करें (इसके बाद उसके आउटपुट को सत्यापित करें), या यदि कुछ करने की आवश्यकता नहीं है तो ${FINISH_TASK_TOOL_NAME} कॉल करें। {{handoffInstruction}} {{completionInstruction}} {{clarityInstruction}}`,
 };
 
 const OPTIONAL_INSTRUCTION_SET: ReadonlySet<string> = new Set([
+	"handoffInstruction",
 	"clarityInstruction",
 	"completionInstruction",
 ]);
 
 function renderInitialClause(
 	template: string,
+	handoffInstruction: string,
 	clarityInstruction: string,
 	completionInstruction: string,
 ): string {
 	return renderPromptTemplate(
 		template,
 		PROMPT_PLACEHOLDERS.criticTask,
-		{ clarityInstruction, completionInstruction },
+		{ handoffInstruction, clarityInstruction, completionInstruction },
 		"template",
 		OPTIONAL_INSTRUCTION_SET,
 	);
@@ -144,45 +163,69 @@ function renderInitialClause(
 export const LOCALE_DICTIONARIES: Readonly<Record<SupportedLocale, LocaleMessages>> = {
 	en: {
 		languageLabel: "English",
+		handoffInstruction: HANDOFF_EN,
 		clarityInstruction: CLARITY_EN,
 		completionInstruction: COMPLETION_EN,
 		taskHeader: "# Task other agent is doing",
 		outputHeader: "# Its output",
 		clarificationHeader: "# User clarification",
-		criticTask: renderInitialClause(CRITIC_TASK_TEMPLATES.en, CLARITY_EN, COMPLETION_EN),
+		criticTask: renderInitialClause(
+			CRITIC_TASK_TEMPLATES.en,
+			HANDOFF_EN,
+			CLARITY_EN,
+			COMPLETION_EN,
+		),
 		userQueryHeader: "# User query",
-		formulateTask: renderInitialClause(FORMULATE_TASK_TEMPLATES.en, CLARITY_EN, COMPLETION_EN),
+		formulateTask: renderInitialClause(
+			FORMULATE_TASK_TEMPLATES.en,
+			HANDOFF_EN,
+			CLARITY_EN,
+			COMPLETION_EN,
+		),
 		formulateFollowup: `Formulate the task for the other coding agent from this query, or call ${FINISH_TASK_TOOL_NAME} if nothing needs to be done.`,
 		critiqueHeader: "# Agent critique",
 		emptyOutputPlaceholder: "(no assistant text output)",
 		taskFinishedNote: "Task finished.",
 		respondInLanguage: "Respond in English.",
-		actorFacingLanguageTemplate: "Write tasks and follow-ups for the other agent in {{language}}.",
+		criticRespondInLanguage: "Use English as your working language and write review in English.",
+		actorFacingLanguageTemplate: "Write prompt for the other agent in {{language}}.",
 		mixedLanguageTemplate:
-			"Use English as your working language, but write tasks and follow-ups for the other agent in {{language}}.",
+			"Use English as your working language and write review in English, but write prompt for the other agent in {{language}}.",
 	},
 	ru: {
 		languageLabel: "Русский (Russian)",
+		handoffInstruction: HANDOFF_RU,
 		clarityInstruction: CLARITY_RU,
 		completionInstruction: COMPLETION_RU,
 		taskHeader: "# Задача другого агента",
 		outputHeader: "# Его вывод",
 		clarificationHeader: "# Уточнение пользователя",
-		criticTask: renderInitialClause(CRITIC_TASK_TEMPLATES.ru, CLARITY_RU, COMPLETION_RU),
+		criticTask: renderInitialClause(
+			CRITIC_TASK_TEMPLATES.ru,
+			HANDOFF_RU,
+			CLARITY_RU,
+			COMPLETION_RU,
+		),
 		userQueryHeader: "# Запрос пользователя",
-		formulateTask: renderInitialClause(FORMULATE_TASK_TEMPLATES.ru, CLARITY_RU, COMPLETION_RU),
+		formulateTask: renderInitialClause(
+			FORMULATE_TASK_TEMPLATES.ru,
+			HANDOFF_RU,
+			CLARITY_RU,
+			COMPLETION_RU,
+		),
 		formulateFollowup: `Сформулируй задачу для другого агента по этому запросу, или вызови ${FINISH_TASK_TOOL_NAME}, если ничего делать не нужно.`,
 		critiqueHeader: "# Критика агента",
 		emptyOutputPlaceholder: "(нет текстового вывода ассистента)",
 		taskFinishedNote: "Задача завершена.",
 		respondInLanguage: "Отвечай на русском языке.",
-		actorFacingLanguageTemplate:
-			"Задачи и следующие сообщения для другого агента пиши на языке: {{language}}.",
+		criticRespondInLanguage: "Используй русский язык как рабочий и пиши review на русском языке.",
+		actorFacingLanguageTemplate: "Поле prompt для другого агента пиши на языке: {{language}}.",
 		mixedLanguageTemplate:
-			"Используй русский язык как рабочий, но задачи и следующие сообщения для другого агента пиши на языке: {{language}}.",
+			"Используй русский язык как рабочий и для review, но prompt для другого агента пиши на языке: {{language}}.",
 	},
 	"zh-CN": {
 		languageLabel: "简体中文 (Simplified Chinese)",
+		handoffInstruction: HANDOFF_ZH_CN,
 		clarityInstruction: CLARITY_ZH_CN,
 		completionInstruction: COMPLETION_ZH_CN,
 		taskHeader: "# 另一个代理正在执行的任务",
@@ -190,12 +233,14 @@ export const LOCALE_DICTIONARIES: Readonly<Record<SupportedLocale, LocaleMessage
 		clarificationHeader: "# 用户补充说明",
 		criticTask: renderInitialClause(
 			CRITIC_TASK_TEMPLATES["zh-CN"],
+			HANDOFF_ZH_CN,
 			CLARITY_ZH_CN,
 			COMPLETION_ZH_CN,
 		),
 		userQueryHeader: "# 用户请求",
 		formulateTask: renderInitialClause(
 			FORMULATE_TASK_TEMPLATES["zh-CN"],
+			HANDOFF_ZH_CN,
 			CLARITY_ZH_CN,
 			COMPLETION_ZH_CN,
 		),
@@ -204,168 +249,262 @@ export const LOCALE_DICTIONARIES: Readonly<Record<SupportedLocale, LocaleMessage
 		emptyOutputPlaceholder: "(无助手文本输出)",
 		taskFinishedNote: "任务已完成。",
 		respondInLanguage: "请使用简体中文回复。",
-		actorFacingLanguageTemplate: "发给另一个代理的任务和后续提示请使用{{language}}编写。",
+		criticRespondInLanguage: "请使用简体中文作为工作语言并编写 review。",
+		actorFacingLanguageTemplate: "发给另一个代理的 prompt 请使用{{language}}编写。",
 		mixedLanguageTemplate:
-			"请使用简体中文作为工作语言，但发给另一个代理的任务和后续提示请使用{{language}}编写。",
+			"请使用简体中文作为工作语言并编写 review，但发给另一个代理的 prompt 请使用{{language}}编写。",
 	},
 	es: {
 		languageLabel: "Español (Spanish)",
+		handoffInstruction: HANDOFF_ES,
 		clarityInstruction: CLARITY_ES,
 		completionInstruction: COMPLETION_ES,
 		taskHeader: "# Tarea que realiza el otro agente",
 		outputHeader: "# Su salida",
 		clarificationHeader: "# Aclaración del usuario",
-		criticTask: renderInitialClause(CRITIC_TASK_TEMPLATES.es, CLARITY_ES, COMPLETION_ES),
+		criticTask: renderInitialClause(
+			CRITIC_TASK_TEMPLATES.es,
+			HANDOFF_ES,
+			CLARITY_ES,
+			COMPLETION_ES,
+		),
 		userQueryHeader: "# Consulta del usuario",
-		formulateTask: renderInitialClause(FORMULATE_TASK_TEMPLATES.es, CLARITY_ES, COMPLETION_ES),
+		formulateTask: renderInitialClause(
+			FORMULATE_TASK_TEMPLATES.es,
+			HANDOFF_ES,
+			CLARITY_ES,
+			COMPLETION_ES,
+		),
 		formulateFollowup: `Formula la tarea para el otro agente de programación a partir de esta consulta, o llama a ${FINISH_TASK_TOOL_NAME} si no hay nada que hacer.`,
 		critiqueHeader: "# Crítica del agente",
 		emptyOutputPlaceholder: "(sin salida de texto del asistente)",
 		taskFinishedNote: "Tarea terminada.",
 		respondInLanguage: "Responde en español.",
-		actorFacingLanguageTemplate:
-			"Escribe las tareas y mensajes de seguimiento para el otro agente en {{language}}.",
+		criticRespondInLanguage: "Usa el español como idioma de trabajo y escribe review en español.",
+		actorFacingLanguageTemplate: "Escribe prompt para el otro agente en {{language}}.",
 		mixedLanguageTemplate:
-			"Usa el español como idioma de trabajo, pero escribe las tareas y mensajes de seguimiento para el otro agente en {{language}}.",
+			"Usa el español como idioma de trabajo y para review, pero escribe prompt para el otro agente en {{language}}.",
 	},
 	pt: {
 		languageLabel: "Português (Portuguese)",
+		handoffInstruction: HANDOFF_PT,
 		clarityInstruction: CLARITY_PT,
 		completionInstruction: COMPLETION_PT,
 		taskHeader: "# Tarefa que o outro agente está executando",
 		outputHeader: "# Sua saída",
 		clarificationHeader: "# Esclarecimento do usuário",
-		criticTask: renderInitialClause(CRITIC_TASK_TEMPLATES.pt, CLARITY_PT, COMPLETION_PT),
+		criticTask: renderInitialClause(
+			CRITIC_TASK_TEMPLATES.pt,
+			HANDOFF_PT,
+			CLARITY_PT,
+			COMPLETION_PT,
+		),
 		userQueryHeader: "# Consulta do usuário",
-		formulateTask: renderInitialClause(FORMULATE_TASK_TEMPLATES.pt, CLARITY_PT, COMPLETION_PT),
+		formulateTask: renderInitialClause(
+			FORMULATE_TASK_TEMPLATES.pt,
+			HANDOFF_PT,
+			CLARITY_PT,
+			COMPLETION_PT,
+		),
 		formulateFollowup: `Formule a tarefa para o outro agente de programação a partir desta consulta, ou chame ${FINISH_TASK_TOOL_NAME} se nada precisar ser feito.`,
 		critiqueHeader: "# Crítica do agente",
 		emptyOutputPlaceholder: "(sem saída de texto do assistente)",
 		taskFinishedNote: "Tarefa concluída.",
 		respondInLanguage: "Responda em português.",
-		actorFacingLanguageTemplate:
-			"Escreva as tarefas e mensagens de acompanhamento para o outro agente em {{language}}.",
+		criticRespondInLanguage:
+			"Use o português como idioma de trabalho e escreva review em português.",
+		actorFacingLanguageTemplate: "Escreva prompt para o outro agente em {{language}}.",
 		mixedLanguageTemplate:
-			"Use o português como idioma de trabalho, mas escreva as tarefas e mensagens de acompanhamento para o outro agente em {{language}}.",
+			"Use o português como idioma de trabalho e para review, mas escreva prompt para o outro agente em {{language}}.",
 	},
 	fr: {
 		languageLabel: "Français (French)",
+		handoffInstruction: HANDOFF_FR,
 		clarityInstruction: CLARITY_FR,
 		completionInstruction: COMPLETION_FR,
 		taskHeader: "# Tâche effectuée par l'autre agent",
 		outputHeader: "# Sa sortie",
 		clarificationHeader: "# Précision de l'utilisateur",
-		criticTask: renderInitialClause(CRITIC_TASK_TEMPLATES.fr, CLARITY_FR, COMPLETION_FR),
+		criticTask: renderInitialClause(
+			CRITIC_TASK_TEMPLATES.fr,
+			HANDOFF_FR,
+			CLARITY_FR,
+			COMPLETION_FR,
+		),
 		userQueryHeader: "# Requête de l'utilisateur",
-		formulateTask: renderInitialClause(FORMULATE_TASK_TEMPLATES.fr, CLARITY_FR, COMPLETION_FR),
+		formulateTask: renderInitialClause(
+			FORMULATE_TASK_TEMPLATES.fr,
+			HANDOFF_FR,
+			CLARITY_FR,
+			COMPLETION_FR,
+		),
 		formulateFollowup: `Formule la tâche pour l'autre agent de codage à partir de cette requête, ou appelle ${FINISH_TASK_TOOL_NAME} s'il n'y a rien à faire.`,
 		critiqueHeader: "# Critique de l'agent",
 		emptyOutputPlaceholder: "(aucune sortie texte de l'assistant)",
 		taskFinishedNote: "Tâche terminée.",
 		respondInLanguage: "Réponds en français.",
-		actorFacingLanguageTemplate:
-			"Rédige les tâches et messages de suivi destinés à l'autre agent en {{language}}.",
+		criticRespondInLanguage:
+			"Utilise le français comme langue de travail et rédige review en français.",
+		actorFacingLanguageTemplate: "Rédige prompt destiné à l'autre agent en {{language}}.",
 		mixedLanguageTemplate:
-			"Utilise le français comme langue de travail, mais rédige les tâches et messages de suivi destinés à l'autre agent en {{language}}.",
+			"Utilise le français comme langue de travail et pour review, mais rédige prompt destiné à l'autre agent en {{language}}.",
 	},
 	de: {
 		languageLabel: "Deutsch (German)",
+		handoffInstruction: HANDOFF_DE,
 		clarityInstruction: CLARITY_DE,
 		completionInstruction: COMPLETION_DE,
 		taskHeader: "# Aufgabe des anderen Agenten",
 		outputHeader: "# Seine Ausgabe",
 		clarificationHeader: "# Klarstellung des Benutzers",
-		criticTask: renderInitialClause(CRITIC_TASK_TEMPLATES.de, CLARITY_DE, COMPLETION_DE),
+		criticTask: renderInitialClause(
+			CRITIC_TASK_TEMPLATES.de,
+			HANDOFF_DE,
+			CLARITY_DE,
+			COMPLETION_DE,
+		),
 		userQueryHeader: "# Benutzeranfrage",
-		formulateTask: renderInitialClause(FORMULATE_TASK_TEMPLATES.de, CLARITY_DE, COMPLETION_DE),
+		formulateTask: renderInitialClause(
+			FORMULATE_TASK_TEMPLATES.de,
+			HANDOFF_DE,
+			CLARITY_DE,
+			COMPLETION_DE,
+		),
 		formulateFollowup: `Formuliere aus dieser Anfrage die Aufgabe für den anderen Coding-Agenten, oder rufe ${FINISH_TASK_TOOL_NAME} auf, falls nichts zu tun ist.`,
 		critiqueHeader: "# Agenten-Kritik",
 		emptyOutputPlaceholder: "(keine Textausgabe des Assistenten)",
 		taskFinishedNote: "Aufgabe abgeschlossen.",
 		respondInLanguage: "Antworte auf Deutsch.",
-		actorFacingLanguageTemplate:
-			"Verfasse Aufgaben und Folgeanweisungen für den anderen Agenten auf {{language}}.",
+		criticRespondInLanguage: "Verwende Deutsch als Arbeitssprache und schreibe review auf Deutsch.",
+		actorFacingLanguageTemplate: "Verfasse prompt für den anderen Agenten auf {{language}}.",
 		mixedLanguageTemplate:
-			"Verwende Deutsch als Arbeitssprache, aber verfasse Aufgaben und Folgeanweisungen für den anderen Agenten auf {{language}}.",
+			"Verwende Deutsch als Arbeitssprache und für review, aber verfasse prompt für den anderen Agenten auf {{language}}.",
 	},
 	ja: {
 		languageLabel: "日本語 (Japanese)",
+		handoffInstruction: HANDOFF_JA,
 		clarityInstruction: CLARITY_JA,
 		completionInstruction: COMPLETION_JA,
 		taskHeader: "# 別のエージェントが実行中のタスク",
 		outputHeader: "# その出力",
 		clarificationHeader: "# ユーザーからの補足",
-		criticTask: renderInitialClause(CRITIC_TASK_TEMPLATES.ja, CLARITY_JA, COMPLETION_JA),
+		criticTask: renderInitialClause(
+			CRITIC_TASK_TEMPLATES.ja,
+			HANDOFF_JA,
+			CLARITY_JA,
+			COMPLETION_JA,
+		),
 		userQueryHeader: "# ユーザーのクエリ",
-		formulateTask: renderInitialClause(FORMULATE_TASK_TEMPLATES.ja, CLARITY_JA, COMPLETION_JA),
+		formulateTask: renderInitialClause(
+			FORMULATE_TASK_TEMPLATES.ja,
+			HANDOFF_JA,
+			CLARITY_JA,
+			COMPLETION_JA,
+		),
 		formulateFollowup: `このクエリから別のコーディングエージェント向けのタスクを作成するか、何もする必要がなければ ${FINISH_TASK_TOOL_NAME} を呼び出してください。`,
 		critiqueHeader: "# エージェントの批評",
 		emptyOutputPlaceholder: "(アシスタントのテキスト出力なし)",
 		taskFinishedNote: "タスクが完了しました。",
 		respondInLanguage: "日本語で応答してください。",
+		criticRespondInLanguage: "作業言語には日本語を使用し、review は日本語で記述してください。",
 		actorFacingLanguageTemplate:
-			"もう一方のエージェント向けのタスクやフォローアップは {{language}} で記述してください。",
+			"もう一方のエージェント向けの prompt は {{language}} で記述してください。",
 		mixedLanguageTemplate:
-			"作業言語には日本語を使用し、もう一方のエージェント向けのタスクやフォローアップは {{language}} で記述してください。",
+			"作業言語と review には日本語を使用し、もう一方のエージェント向けの prompt は {{language}} で記述してください。",
 	},
 	ko: {
 		languageLabel: "한국어 (Korean)",
+		handoffInstruction: HANDOFF_KO,
 		clarityInstruction: CLARITY_KO,
 		completionInstruction: COMPLETION_KO,
 		taskHeader: "# 다른 에이전트가 수행 중인 작업",
 		outputHeader: "# 에이전트 출력",
 		clarificationHeader: "# 사용자 추가 설명",
-		criticTask: renderInitialClause(CRITIC_TASK_TEMPLATES.ko, CLARITY_KO, COMPLETION_KO),
+		criticTask: renderInitialClause(
+			CRITIC_TASK_TEMPLATES.ko,
+			HANDOFF_KO,
+			CLARITY_KO,
+			COMPLETION_KO,
+		),
 		userQueryHeader: "# 사용자 요청",
-		formulateTask: renderInitialClause(FORMULATE_TASK_TEMPLATES.ko, CLARITY_KO, COMPLETION_KO),
+		formulateTask: renderInitialClause(
+			FORMULATE_TASK_TEMPLATES.ko,
+			HANDOFF_KO,
+			CLARITY_KO,
+			COMPLETION_KO,
+		),
 		formulateFollowup: `이 요청을 바탕으로 다른 코딩 에이전트에게 줄 작업을 구체화하거나, 할 작업이 없다면 ${FINISH_TASK_TOOL_NAME}를 호출하세요.`,
 		critiqueHeader: "# 에이전트 비평",
 		emptyOutputPlaceholder: "(어시스턴트 텍스트 출력 없음)",
 		taskFinishedNote: "작업이 완료되었습니다.",
 		respondInLanguage: "한국어로 응답하세요.",
+		criticRespondInLanguage: "작업 언어로 한국어를 사용하고 review는 한국어로 작성하세요.",
 		actorFacingLanguageTemplate:
-			"다른 에이전트에게 전달할 작업과 후속 메시지는 {{language}} 언어로 작성하세요.",
+			"다른 에이전트에게 전달할 prompt는 {{language}} 언어로 작성하세요.",
 		mixedLanguageTemplate:
-			"작업 언어로는 한국어를 사용하되, 다른 에이전트에게 전달할 작업과 후속 메시지는 {{language}} 언어로 작성하세요.",
+			"작업 언어와 review에는 한국어를 사용하되, 다른 에이전트에게 전달할 prompt는 {{language}} 언어로 작성하세요.",
 	},
 	ar: {
 		languageLabel: "العربية (Arabic)",
+		handoffInstruction: HANDOFF_AR,
 		clarityInstruction: CLARITY_AR,
 		completionInstruction: COMPLETION_AR,
 		taskHeader: "# المهمة التي ينفذها الوكيل الآخر",
 		outputHeader: "# مخرجاته",
 		clarificationHeader: "# توضيح المستخدم",
-		criticTask: renderInitialClause(CRITIC_TASK_TEMPLATES.ar, CLARITY_AR, COMPLETION_AR),
+		criticTask: renderInitialClause(
+			CRITIC_TASK_TEMPLATES.ar,
+			HANDOFF_AR,
+			CLARITY_AR,
+			COMPLETION_AR,
+		),
 		userQueryHeader: "# طلب المستخدم",
-		formulateTask: renderInitialClause(FORMULATE_TASK_TEMPLATES.ar, CLARITY_AR, COMPLETION_AR),
+		formulateTask: renderInitialClause(
+			FORMULATE_TASK_TEMPLATES.ar,
+			HANDOFF_AR,
+			CLARITY_AR,
+			COMPLETION_AR,
+		),
 		formulateFollowup: `صُغ المهمة لوكيل البرمجة الآخر بناءً على هذا الطلب، أو استدعِ ${FINISH_TASK_TOOL_NAME} إذا لم يكن هناك ما يلزم فعله.`,
 		critiqueHeader: "# نقد الوكيل",
 		emptyOutputPlaceholder: "(لا توجد مخرجات نصية من المساعد)",
 		taskFinishedNote: "اكتملت المهمة.",
 		respondInLanguage: "أجب باللغة العربية.",
-		actorFacingLanguageTemplate:
-			"اكتب المهام ورسائل المتابعة الموجهة للوكيل الآخر باللغة: {{language}}.",
+		criticRespondInLanguage: "استخدم اللغة العربية كلغة عمل واكتب review باللغة العربية.",
+		actorFacingLanguageTemplate: "اكتب prompt الموجه للوكيل الآخر باللغة: {{language}}.",
 		mixedLanguageTemplate:
-			"استخدم اللغة العربية كلغة عمل، ولكن اكتب المهام ورسائل المتابعة الموجهة للوكيل الآخر باللغة: {{language}}.",
+			"استخدم اللغة العربية كلغة عمل ولحقل review، ولكن اكتب prompt الموجه للوكيل الآخر باللغة: {{language}}.",
 	},
 	hi: {
 		languageLabel: "हिन्दी (Hindi)",
+		handoffInstruction: HANDOFF_HI,
 		clarityInstruction: CLARITY_HI,
 		completionInstruction: COMPLETION_HI,
 		taskHeader: "# दूसरे एजेंट द्वारा किया जा रहा कार्य",
 		outputHeader: "# उसका आउटपुट",
 		clarificationHeader: "# उपयोगकर्ता स्पष्टीकरण",
-		criticTask: renderInitialClause(CRITIC_TASK_TEMPLATES.hi, CLARITY_HI, COMPLETION_HI),
+		criticTask: renderInitialClause(
+			CRITIC_TASK_TEMPLATES.hi,
+			HANDOFF_HI,
+			CLARITY_HI,
+			COMPLETION_HI,
+		),
 		userQueryHeader: "# उपयोगकर्ता प्रश्न",
-		formulateTask: renderInitialClause(FORMULATE_TASK_TEMPLATES.hi, CLARITY_HI, COMPLETION_HI),
+		formulateTask: renderInitialClause(
+			FORMULATE_TASK_TEMPLATES.hi,
+			HANDOFF_HI,
+			CLARITY_HI,
+			COMPLETION_HI,
+		),
 		formulateFollowup: `इस प्रश्न से दूसरे कोडिंग एजेंट के लिए कार्य तैयार करें, या यदि कुछ करने की आवश्यकता नहीं है तो ${FINISH_TASK_TOOL_NAME} कॉल करें।`,
 		critiqueHeader: "# एजेंट समीक्षा",
 		emptyOutputPlaceholder: "(सहायक का कोई टेक्स्ट आउटपुट नहीं)",
 		taskFinishedNote: "कार्य पूरा हुआ।",
 		respondInLanguage: "हिन्दी में उत्तर दें।",
-		actorFacingLanguageTemplate: "दूसरे एजेंट के लिए कार्य और फ़ॉलो-अप संदेश {{language}} में लिखें।",
+		criticRespondInLanguage: "कार्य भाषा के रूप में हिन्दी का उपयोग करें और review हिन्दी में लिखें।",
+		actorFacingLanguageTemplate: "दूसरे एजेंट के लिए prompt {{language}} में लिखें।",
 		mixedLanguageTemplate:
-			"कार्य भाषा के रूप में हिन्दी का उपयोग करें, लेकिन दूसरे एजेंट के लिए कार्य और फ़ॉलो-अप संदेश {{language}} में लिखें।",
+			"कार्य भाषा और review के लिए हिन्दी का उपयोग करें, लेकिन दूसरे एजेंट के लिए prompt {{language}} में लिखें।",
 	},
 };
 
@@ -465,7 +604,7 @@ export function buildCriticLanguageInstruction(
 	const criticDict = getLocaleMessages(criticLanguage);
 	const criticLabel = criticDict.languageLabel;
 
-	const respondTemplate = templates?.respondInLanguage ?? criticDict.respondInLanguage;
+	const respondTemplate = templates?.respondInLanguage ?? criticDict.criticRespondInLanguage;
 	const actorFacingTemplate =
 		templates?.actorFacingLanguageTemplate ?? criticDict.actorFacingLanguageTemplate;
 	const mixedTemplate = templates?.mixedLanguageTemplate ?? criticDict.mixedLanguageTemplate;
@@ -547,6 +686,7 @@ export function resolveLocalizedPrompts(
 	const criticDict = getLocaleMessages(criticLanguage);
 	const actorDict = getLocaleMessages(actorLanguage);
 
+	const handoffInstruction = validated.handoffInstruction ?? criticDict.handoffInstruction;
 	const clarityInstruction = validated.clarityInstruction ?? criticDict.clarityInstruction;
 	const completionInstruction = validated.completionInstruction ?? criticDict.completionInstruction;
 	const taskHeader = validated.taskHeader ?? criticDict.taskHeader;
@@ -563,6 +703,7 @@ export function resolveLocalizedPrompts(
 	const criticTaskTemplate = validated.criticTask ?? CRITIC_TASK_TEMPLATES[criticLocale];
 	const criticTask = renderInitialClause(
 		criticTaskTemplate,
+		handoffInstruction,
 		clarityInstruction,
 		completionInstruction,
 	);
@@ -570,11 +711,13 @@ export function resolveLocalizedPrompts(
 	const formulateTaskTemplate = validated.formulateTask ?? FORMULATE_TASK_TEMPLATES[criticLocale];
 	const formulateTask = renderInitialClause(
 		formulateTaskTemplate,
+		handoffInstruction,
 		clarityInstruction,
 		completionInstruction,
 	);
 
-	const criticRespondInLanguage = validated.criticRespondInLanguage ?? criticDict.respondInLanguage;
+	const criticRespondInLanguage =
+		validated.criticRespondInLanguage ?? criticDict.criticRespondInLanguage;
 	const criticActorFacingLanguage =
 		validated.criticActorFacingLanguage ?? criticDict.actorFacingLanguageTemplate;
 	const criticMixedLanguage = validated.criticMixedLanguage ?? criticDict.mixedLanguageTemplate;
@@ -624,6 +767,7 @@ export function resolveLocalizedPrompts(
 		formulateFollowup,
 		clarification,
 		critique,
+		handoffInstruction,
 		clarityInstruction,
 		completionInstruction,
 		actorLanguageInstruction,

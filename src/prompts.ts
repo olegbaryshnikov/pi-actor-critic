@@ -48,11 +48,13 @@ const CRITIC_INITIAL_OPTIONALS: ReadonlySet<
 	| "task"
 	| "clarifications"
 	| "output"
+	| "handoffInstruction"
 	| "clarityInstruction"
 	| "completionInstruction"
 	| "languageInstruction"
 > = new Set([
 	"clarifications",
+	"handoffInstruction",
 	"clarityInstruction",
 	"completionInstruction",
 	"languageInstruction",
@@ -63,14 +65,30 @@ const CRITIC_REVIEW_OPTIONALS: ReadonlySet<"clarifications" | "output"> = new Se
 ]);
 
 const FORMULATE_INITIAL_OPTIONALS: ReadonlySet<
-	"task" | "query" | "clarityInstruction" | "completionInstruction" | "languageInstruction"
-> = new Set(["clarityInstruction", "completionInstruction", "languageInstruction"]);
+	| "task"
+	| "query"
+	| "handoffInstruction"
+	| "clarityInstruction"
+	| "completionInstruction"
+	| "languageInstruction"
+> = new Set([
+	"handoffInstruction",
+	"clarityInstruction",
+	"completionInstruction",
+	"languageInstruction",
+]);
 
 const FORMULATE_INITIAL_EMPTY_QUERY_OPTIONALS: ReadonlySet<
-	"task" | "query" | "clarityInstruction" | "completionInstruction" | "languageInstruction"
+	| "task"
+	| "query"
+	| "handoffInstruction"
+	| "clarityInstruction"
+	| "completionInstruction"
+	| "languageInstruction"
 > = new Set([
 	"task",
 	"query",
+	"handoffInstruction",
 	"clarityInstruction",
 	"completionInstruction",
 	"languageInstruction",
@@ -318,6 +336,7 @@ export function buildCriticReviewPrompt(input: BuildCriticReviewPromptInput): Cr
 				task: hasTask ? (input.initialTask ?? "") : "",
 				clarifications: formattedClarifications,
 				output: input.squashedOutput,
+				handoffInstruction: effectivePrompts.handoffInstruction,
 				clarityInstruction: effectivePrompts.clarityInstruction,
 				completionInstruction: effectivePrompts.completionInstruction,
 				languageInstruction,
@@ -371,6 +390,7 @@ export function buildCriticFormulatePrompt(
 			{
 				task: queryValue,
 				query: queryValue,
+				handoffInstruction: effectivePrompts.handoffInstruction,
 				clarityInstruction: effectivePrompts.clarityInstruction,
 				completionInstruction: effectivePrompts.completionInstruction,
 				languageInstruction,

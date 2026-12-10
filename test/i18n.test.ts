@@ -3,6 +3,7 @@ import {
 	FINISH_TASK_TOOL_NAME,
 	LOCALE_DICTIONARIES,
 	type LocaleMessages,
+	SUBMIT_FOLLOWUP_TOOL_NAME,
 	SUPPORTED_LOCALES,
 	buildActorLanguageInstruction,
 	buildCriticLanguageInstruction,
@@ -48,15 +49,29 @@ describe("i18n locale resolution and dictionary completeness", () => {
 			expect(dict.userQueryHeader.startsWith("# ")).toBe(true);
 			expect(dict.critiqueHeader.startsWith("# ")).toBe(true);
 
-			// Machine-facing tool identifier finish_task and summary parameter must remain verbatim in every locale
+			// Machine-facing tool identifiers submit_followup / finish_task and parameter names must remain verbatim in every locale
+			expect(dict.handoffInstruction).toContain(SUBMIT_FOLLOWUP_TOOL_NAME);
+			expect(dict.handoffInstruction).toContain("review");
+			expect(dict.criticTask).toContain(SUBMIT_FOLLOWUP_TOOL_NAME);
 			expect(dict.criticTask).toContain(FINISH_TASK_TOOL_NAME);
+			expect(dict.formulateTask).toContain(SUBMIT_FOLLOWUP_TOOL_NAME);
 			expect(dict.formulateTask).toContain(FINISH_TASK_TOOL_NAME);
 			expect(dict.formulateFollowup).toContain(FINISH_TASK_TOOL_NAME);
 			expect(dict.completionInstruction).toContain(FINISH_TASK_TOOL_NAME);
 			expect(dict.completionInstruction).toContain("summary");
 
-			// Initial Critic clarity & completion guidance must appear in both initial review and initial formulation,
+			// Critic language templates must explicitly target review and prompt fields
+			expect(dict.criticRespondInLanguage).toContain("review");
+			expect(dict.actorFacingLanguageTemplate).toContain("prompt");
+			expect(dict.mixedLanguageTemplate).toContain("review");
+			expect(dict.mixedLanguageTemplate).toContain("prompt");
+
+			// Initial Critic handoff, clarity & completion guidance must appear in both initial review and initial formulation,
 			// and must not be repeated in subsequent-turn formulateFollowup
+			expect(dict.criticTask).toContain(dict.handoffInstruction);
+			expect(dict.formulateTask).toContain(dict.handoffInstruction);
+			expect(dict.formulateFollowup).not.toContain(dict.handoffInstruction);
+
 			expect(dict.criticTask).toContain(dict.clarityInstruction);
 			expect(dict.formulateTask).toContain(dict.clarityInstruction);
 			expect(dict.formulateFollowup).not.toContain(dict.clarityInstruction);
@@ -70,6 +85,9 @@ describe("i18n locale resolution and dictionary completeness", () => {
 			expect(dict.mixedLanguageTemplate).toContain("{{language}}");
 		}
 
+		expect(LOCALE_DICTIONARIES.en.handoffInstruction).toBe(
+			"Use submit_followup for the other agent's next instruction; put optional review notes in review.",
+		);
 		expect(LOCALE_DICTIONARIES.en.clarityInstruction).toBe(
 			"Keep it clear, but simplify as possible.",
 		);
@@ -126,10 +144,14 @@ describe("i18n locale resolution and dictionary completeness", () => {
 
 		const withOverride = resolveLocalizedPrompts("es", "ru", {
 			taskHeader: "# Custom Override",
+			handoffInstruction: "Custom submit_followup / review note.",
 			completionInstruction: "Custom finish_task summary note.",
 		});
 		expect(withOverride.taskHeader).toBe("# Custom Override");
+		expect(withOverride.handoffInstruction).toBe("Custom submit_followup / review note.");
 		expect(withOverride.completionInstruction).toBe("Custom finish_task summary note.");
+		expect(withOverride.criticTask).toContain("Custom submit_followup / review note.");
+		expect(withOverride.formulateTask).toContain("Custom submit_followup / review note.");
 		expect(withOverride.criticTask).toContain("Custom finish_task summary note.");
 		expect(withOverride.formulateTask).toContain("Custom finish_task summary note.");
 		expect(withOverride.outputHeader).toBe(LOCALE_DICTIONARIES.ru.outputHeader);
@@ -143,23 +165,27 @@ describe("i18n locale resolution and dictionary completeness", () => {
 
 		expect(buildCriticLanguageInstruction(undefined, undefined)).toBeUndefined();
 
-		// Only criticLanguage set
-		expect(buildCriticLanguageInstruction("ru", undefined)).toBe("Отвечай на русском языке.");
-
-		// Only actorLanguage set (Critic defaults to English working prompt, writes Actor text in Russian)
-		expect(buildCriticLanguageInstruction(undefined, "ru")).toBe(
-			"Write tasks and follow-ups for the other agent in Русский (Russian).",
+		// Only criticLanguage set -> working language and review in Russian
+		expect(buildCriticLanguageInstruction("ru", undefined)).toBe(
+			"Используй русский язык как рабочий и пиши review на русском языке.",
 		);
 
-		// Mixed: Critic in Russian, Actor in English
+		// Only actorLanguage set -> prompt for the other agent in Russian
+		expect(buildCriticLanguageInstruction(undefined, "ru")).toBe(
+			"Write prompt for the other agent in Русский (Russian).",
+		);
+
+		// Mixed: Critic in Russian (working + review), Actor prompt in English
 		const mixedRuEn = buildCriticLanguageInstruction("ru", "en");
 		expect(mixedRuEn).toBe(
-			"Используй русский язык как рабочий, но задачи и следующие сообщения для другого агента пиши на языке: English.",
+			"Используй русский язык как рабочий и для review, но prompt для другого агента пиши на языке: English.",
 		);
 
 		// Matching: both in German
 		const bothDe = buildCriticLanguageInstruction("de", "de");
-		expect(bothDe).toContain("Antworte auf Deutsch.");
-		expect(bothDe).toContain("Deutsch (German)");
+		expect(bothDe).toContain(
+			"Verwende Deutsch als Arbeitssprache und schreibe review auf Deutsch.",
+		);
+		expect(bothDe).toContain("Verfasse prompt für den anderen Agenten auf Deutsch (German).");
 	});
 });

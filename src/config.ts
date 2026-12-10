@@ -6,6 +6,7 @@ import {
 	FINISH_TASK_TOOL_NAME,
 	type LocalePromptsSubset,
 	type ResolvedPromptOverrides,
+	SUBMIT_FOLLOWUP_TOOL_NAME,
 	type SupportedLocale,
 	getExplicitPromptOverrides,
 	resolveLocale,
@@ -19,7 +20,7 @@ import {
 	resolvePromptTemplateSource,
 } from "./templates.ts";
 
-export { FINISH_TASK_TOOL_NAME };
+export { FINISH_TASK_TOOL_NAME, SUBMIT_FOLLOWUP_TOOL_NAME };
 
 export const CONFIG_FILE_NAME = "actor-critic.json";
 export const CONFIG_DIR_NAME = ".pi";
