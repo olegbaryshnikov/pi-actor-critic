@@ -100,10 +100,14 @@ export interface ActorCriticExtensionOptions {
 	readonly modelRuntime?: ModelRuntime | undefined;
 }
 
+export type LoopOutcome = "finished" | "inconclusive" | "error" | "max_iterations";
+
 interface PersistedState {
 	readonly criticSessionFile?: string | undefined;
 	readonly firstDialogCompleted: boolean;
 	readonly criticDialogStarted?: boolean | undefined;
+	readonly lastOutcome?: LoopOutcome | undefined;
+	readonly lastError?: string | undefined;
 	readonly runtimeOverrides?: PartialActorCriticConfig | undefined;
 }
 
@@ -262,11 +266,13 @@ export function createActorCriticExtension(
 			updateStatusUi(ctx);
 		}
 
-		function persistState(): void {
+		function persistState(lastOutcome?: LoopOutcome, lastError?: string): void {
 			const data: PersistedState = {
 				criticSessionFile: critic.sessionFile,
 				firstDialogCompleted: !firstDialogPending,
 				criticDialogStarted: critic.hasStartedDialog,
+				...(lastOutcome !== undefined ? { lastOutcome } : {}),
+				...(lastError !== undefined ? { lastError } : {}),
 				...(Object.keys(runtimeOverrides).length > 0 ? { runtimeOverrides } : {}),
 			};
 			pi.appendEntry(STATE_ENTRY_TYPE, data);
@@ -455,16 +461,15 @@ export function createActorCriticExtension(
 		pi.registerCommand("critic", {
 			description: "Queue a clarification exclusively for the Critic",
 			handler: async (rawArgs, ctx) => {
-				const text = rawArgs.trim();
-				if (text.length === 0) {
+				if (rawArgs.trim().length === 0) {
 					ctx.ui.notify("Usage: /critic <clarification>", "warning");
 					return;
 				}
 				if (critic.isRunning) {
-					const formatted = `${config.prompts.clarificationHeader}\n${text}`;
+					const formatted = `${config.prompts.clarificationHeader}\n${rawArgs}`;
 					await critic.steer(formatted);
 				} else {
-					pendingClarifications.push({ text });
+					pendingClarifications.push({ text: rawArgs });
 				}
 				updateStatusUi(ctx);
 				ctx.ui.notify("Clarification queued for Critic.", "info");
@@ -508,7 +513,7 @@ export function createActorCriticExtension(
 			if (loopActive && event.source !== "extension") {
 				if (config.midTaskInputTarget === "critic") {
 					if (critic.isRunning) {
-						const formatted = `${config.prompts.clarificationHeader}\n${event.text.trim()}`;
+						const formatted = `${config.prompts.clarificationHeader}\n${event.text}`;
 						await critic.steer(formatted, event.images);
 					} else {
 						pendingClarifications.push({
@@ -562,8 +567,11 @@ export function createActorCriticExtension(
 					}
 				}
 
-				if (decision.kind === "aborted_or_error") {
-					persistState();
+				if (decision.kind === "aborted_or_error" || decision.kind === "inconclusive") {
+					persistState(
+						decision.kind === "inconclusive" ? "inconclusive" : "error",
+						decision.reason,
+					);
 					resetLoopTransientState();
 					updateStatusUi(ctx);
 					if (ctx.hasUI) {
@@ -573,7 +581,7 @@ export function createActorCriticExtension(
 				}
 
 				if (decision.kind === "finished") {
-					persistState();
+					persistState("finished");
 					resetLoopTransientState();
 					updateStatusUi(ctx);
 					const fallbackNote = getLocaleMessages(
@@ -714,20 +722,28 @@ export function createActorCriticExtension(
 				}
 			}
 
-			persistState();
-
-			if (decision.kind === "aborted_or_error" || decision.kind === "finished") {
+			if (decision.kind === "aborted_or_error" || decision.kind === "inconclusive") {
+				persistState(decision.kind === "inconclusive" ? "inconclusive" : "error", decision.reason);
 				resetLoopTransientState();
 				updateStatusUi(ctx);
-				if (decision.kind === "finished" && ctx.hasUI) {
-					ctx.ui.notify("Critic concluded task.", "info");
-				} else if (decision.kind === "aborted_or_error" && ctx.hasUI) {
+				if (ctx.hasUI) {
 					ctx.ui.notify(decision.reason, "error");
 				}
 				return undefined;
 			}
 
+			if (decision.kind === "finished") {
+				persistState("finished");
+				resetLoopTransientState();
+				updateStatusUi(ctx);
+				if (ctx.hasUI) {
+					ctx.ui.notify("Critic concluded task.", "info");
+				}
+				return undefined;
+			}
+
 			if (config.maxIterations > 0 && iterationCount >= config.maxIterations) {
+				persistState("max_iterations");
 				resetLoopTransientState();
 				updateStatusUi(ctx);
 				if (ctx.hasUI) {
@@ -738,6 +754,8 @@ export function createActorCriticExtension(
 				}
 				return undefined;
 			}
+
+			persistState();
 
 			iterationCount += 1;
 			pendingFollowUpToActor = {

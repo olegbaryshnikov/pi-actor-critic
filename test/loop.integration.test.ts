@@ -899,4 +899,123 @@ export default function (pi: ExtensionAPI): void {
 		// Actor Dialog 2 got Critic's second formulated task WITHOUT repeating "Respond in English."
 		expect(actorUserTurns[1]?.[1]).toBe("Also export BUILD = 2 from version.mjs.");
 	});
+
+	it("treats empty Critic output without finish_task as an explicit inconclusive error rather than task completion", async () => {
+		const harness = await createHarness();
+		let actorCalls = 0;
+
+		harness.actorFaux.setResponses([
+			() => {
+				actorCalls += 1;
+				return fauxAssistantMessage("Wrote partial implementation.");
+			},
+		]);
+
+		// Critic inspects a file in step 1, then emits empty/whitespace-only output in step 2 without calling finish_task
+		harness.criticFaux.setResponses([
+			() =>
+				fauxAssistantMessage([
+					fauxText("Inspecting workspace..."),
+					fauxToolCall("ls", { path: "." }),
+				]),
+			() => fauxAssistantMessage("   \n\t  "),
+		]);
+
+		await harness.session.prompt("Implement feature.");
+
+		// Actor must NOT receive a second turn or a bogus "Inspecting workspace..." follow-up
+		expect(actorCalls).toBe(1);
+
+		const stateEntries = harness.session.sessionManager
+			.getEntries()
+			.filter((e) => e.type === "custom" && e.customType === STATE_ENTRY_TYPE);
+		const lastState = stateEntries[stateEntries.length - 1];
+		expect(lastState?.type).toBe("custom");
+		const stateData =
+			lastState?.type === "custom"
+				? (lastState.data as { lastOutcome?: string; lastError?: string })
+				: undefined;
+		expect(stateData?.lastOutcome).toBe("inconclusive");
+		expect(stateData?.lastError).toMatch(/without calling finish_task/);
+
+		// Also verify formulateTaskWithCritic: true when Critic emits empty output without finish_task
+		const formulateHarness = await createHarness({
+			config: { formulateTaskWithCritic: true },
+		});
+		let formulateActorCalls = 0;
+		formulateHarness.actorFaux.setResponses([
+			() => {
+				formulateActorCalls += 1;
+				return fauxAssistantMessage("Should not run.");
+			},
+		]);
+		formulateHarness.criticFaux.setResponses([() => fauxAssistantMessage("")]);
+
+		await formulateHarness.session.prompt("Formulate something.");
+
+		expect(formulateActorCalls).toBe(0);
+		// Must NOT emit a fake "Task finished." critique message
+		expect(
+			formulateHarness.session.messages.some(
+				(m) => m.role === "custom" && m.customType === CRITIQUE_MESSAGE_TYPE,
+			),
+		).toBe(false);
+		const formulateStates = formulateHarness.session.sessionManager
+			.getEntries()
+			.filter((e) => e.type === "custom" && e.customType === STATE_ENTRY_TYPE);
+		const lastFormulateState = formulateStates[formulateStates.length - 1];
+		const formulateData =
+			lastFormulateState?.type === "custom"
+				? (lastFormulateState.data as { lastOutcome?: string; lastError?: string })
+				: undefined;
+		expect(formulateData?.lastOutcome).toBe("inconclusive");
+		expect(formulateData?.lastError).toMatch(/without calling finish_task/);
+	});
+
+	it("preserves whitespace-sensitive tasks, clarifications, Actor outputs, and Critic follow-ups verbatim end-to-end", async () => {
+		const harness = await createHarness({
+			config: {
+				actorLanguage: "en",
+				criticLanguage: "en",
+				followupFraming: "critique",
+			},
+		});
+
+		const actorPromptsSeen: string[][] = [];
+		const criticPromptsSeen: string[][] = [];
+
+		const wsTask = "  Write Makefile rule:\n\ttest:\n\t\tpytest -q  \n";
+		const wsActorOut = "  Drafted rule:\n\ttest:\n\t\tpytest   \n";
+		const wsCriticFollowUp = "    Add `-q` flag:\n\ttest:\n\t\tpytest -q  \n";
+
+		harness.actorFaux.setResponses([
+			(ctx) => {
+				actorPromptsSeen.push(getUserMessages(ctx));
+				return fauxAssistantMessage(wsActorOut);
+			},
+			(ctx) => {
+				actorPromptsSeen.push(getUserMessages(ctx));
+				return fauxAssistantMessage("  Updated Makefile.  \n");
+			},
+		]);
+
+		harness.criticFaux.setResponses([
+			(ctx) => {
+				criticPromptsSeen.push(getUserMessages(ctx));
+				return fauxAssistantMessage(wsCriticFollowUp);
+			},
+			() => fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, {})]),
+		]);
+
+		await harness.session.prompt(wsTask);
+
+		// Actor's initial prompt kept leading spaces, tab-indented lines, and trailing spaces/newline before "\n\nRespond in English."
+		expect(actorPromptsSeen[0]?.[0]).toBe(`${wsTask}\n\nRespond in English.`);
+		// Critic received untrimmed wsTask and untrimmed wsActorOut, plus initial clarity guidance
+		expect(criticPromptsSeen[0]?.[0]).toContain(`# Task other agent is doing\n${wsTask}`);
+		expect(criticPromptsSeen[0]?.[0]).toContain(`# Its output\n${wsActorOut}`);
+		expect(criticPromptsSeen[0]?.[0]).toContain("Keep it clear, but simplify as possible.");
+		// Actor received untrimmed wsCriticFollowUp under `# Agent critique`
+		expect(actorPromptsSeen[1]?.[1]).toBe(`# Agent critique\n${wsCriticFollowUp}`);
+	});
 });

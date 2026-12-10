@@ -53,10 +53,20 @@ describe("i18n locale resolution and dictionary completeness", () => {
 			expect(dict.formulateTask).toContain(FINISH_TASK_TOOL_NAME);
 			expect(dict.formulateFollowup).toContain(FINISH_TASK_TOOL_NAME);
 
+			// Initial Critic clarity guidance must appear in both initial review and initial formulation,
+			// and must not be repeated in subsequent-turn formulateFollowup
+			expect(dict.criticTask).toContain(dict.clarityInstruction);
+			expect(dict.formulateTask).toContain(dict.clarityInstruction);
+			expect(dict.formulateFollowup).not.toContain(dict.clarityInstruction);
+
 			// Cross-language templates must contain the {language} placeholder
 			expect(dict.actorFacingLanguageTemplate).toContain("{language}");
 			expect(dict.mixedLanguageTemplate).toContain("{language}");
 		}
+
+		expect(LOCALE_DICTIONARIES.en.clarityInstruction).toBe(
+			"Keep it clear, but simplify as possible.",
+		);
 	});
 
 	it("normalizes canonical tags and falls back regional and script variants to their base supported locale", () => {

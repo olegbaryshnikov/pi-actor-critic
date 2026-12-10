@@ -31,6 +31,10 @@ export type CriticDecision =
 			readonly followUp: string;
 	  }
 	| {
+			readonly kind: "inconclusive";
+			readonly reason: string;
+	  }
+	| {
 			readonly kind: "aborted_or_error";
 			readonly reason: string;
 	  };
@@ -354,9 +358,8 @@ export class CriticRunner {
 			};
 		}
 
-		const assistantText = extractFinalTurnText(turnAssistants);
-
 		if (this.#taskFinishedInTurn) {
+			const assistantText = extractFinalTurnText(turnAssistants);
 			return {
 				kind: "finished",
 				summary: this.#finishSummary,
@@ -364,16 +367,24 @@ export class CriticRunner {
 			};
 		}
 
-		if (assistantText.length === 0) {
+		if (lastAssistant === undefined) {
 			return {
-				kind: "finished",
-				assistantText: "",
+				kind: "inconclusive",
+				reason: `Critic produced no assistant response without calling ${FINISH_TASK_TOOL_NAME}.`,
+			};
+		}
+
+		const finalText = extractAssistantText(lastAssistant);
+		if (finalText.trim().length === 0) {
+			return {
+				kind: "inconclusive",
+				reason: `Critic produced empty output without calling ${FINISH_TASK_TOOL_NAME}.`,
 			};
 		}
 
 		return {
 			kind: "followup",
-			followUp: assistantText,
+			followUp: finalText,
 		};
 	}
 }

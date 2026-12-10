@@ -37,18 +37,23 @@ export interface BuildCriticFormulatePromptOptions {
 	readonly actorLanguage?: SupportedLocale | undefined;
 }
 
+function hasNonWhitespace(value: string): boolean {
+	return value.trim().length > 0;
+}
+
 function isAssistantMessage(message: AgentMessage): message is AssistantMessage {
 	return message.role === "assistant" && Array.isArray(message.content);
 }
 
+/**
+ * Extract assistant text blocks verbatim without trimming leading/trailing whitespace.
+ * Uses trimming solely to skip empty/whitespace-only content blocks.
+ */
 export function extractAssistantText(message: AssistantMessage): string {
 	const textParts: string[] = [];
 	for (const block of message.content) {
-		if (block.type === "text") {
-			const trimmed = block.text.trim();
-			if (trimmed.length > 0) {
-				textParts.push(trimmed);
-			}
+		if (block.type === "text" && hasNonWhitespace(block.text)) {
+			textParts.push(block.text);
 		}
 	}
 	return textParts.join("\n");
@@ -89,8 +94,8 @@ function selectIterationEntries(
 
 /**
  * Squash an Actor iteration's projected messages into a single text block verbatim.
- * Preserves exact assistant text messages in order, and includes an in-session
- * compaction summary if earlier messages of the same iteration were compacted.
+ * Preserves exact assistant text messages (including leading/trailing whitespace) in order,
+ * and includes an in-session compaction summary if earlier messages of the same iteration were compacted.
  */
 export function squashIterationEntries(
 	entries: readonly ProjectedSessionEntry[],
@@ -103,13 +108,12 @@ export function squashIterationEntries(
 	for (const entry of slice) {
 		for (const message of entry.messages) {
 			if (message.role === "compactionSummary") {
-				const summary = message.summary.trim();
-				if (summary.length > 0) {
-					blocks.push(summary);
+				if (hasNonWhitespace(message.summary)) {
+					blocks.push(message.summary);
 				}
 			} else if (isAssistantMessage(message)) {
 				const text = extractAssistantText(message);
-				if (text.length > 0) {
+				if (hasNonWhitespace(text)) {
 					blocks.push(text);
 				}
 			}
@@ -126,13 +130,12 @@ export function squashAssistantMessages(
 	const blocks: string[] = [];
 	for (const message of messages) {
 		if (message.role === "compactionSummary") {
-			const summary = message.summary.trim();
-			if (summary.length > 0) {
-				blocks.push(summary);
+			if (hasNonWhitespace(message.summary)) {
+				blocks.push(message.summary);
 			}
 		} else if (isAssistantMessage(message)) {
 			const text = extractAssistantText(message);
-			if (text.length > 0) {
+			if (hasNonWhitespace(text)) {
 				blocks.push(text);
 			}
 		}
@@ -142,7 +145,7 @@ export function squashAssistantMessages(
 
 /**
  * Attach Actor's initial language preference once alongside its first task prompt,
- * preserving the original user/task text verbatim.
+ * preserving the original user/task text (including leading/trailing whitespace) verbatim.
  */
 export function applyActorInitialLanguage(
 	text: string,
@@ -152,16 +155,15 @@ export function applyActorInitialLanguage(
 	if (instruction === undefined) {
 		return text;
 	}
-	const trimmedEnd = text.trimEnd();
-	return trimmedEnd.length > 0 ? `${trimmedEnd}\n\n${instruction}` : instruction;
+	return hasNonWhitespace(text) ? `${text}\n\n${instruction}` : instruction;
 }
 
 export function buildCriticReviewPrompt(input: BuildCriticReviewPromptInput): CriticPromptPayload {
 	const sections: string[] = [];
 	const images: ImageContent[] = [];
 
-	if (input.initialTask !== undefined && input.initialTask.trim().length > 0) {
-		sections.push(`${input.prompts.taskHeader}\n${input.initialTask.trim()}`);
+	if (input.initialTask !== undefined && hasNonWhitespace(input.initialTask)) {
+		sections.push(`${input.prompts.taskHeader}\n${input.initialTask}`);
 	}
 	if (input.initialImages !== undefined) {
 		images.push(...input.initialImages);
@@ -169,9 +171,8 @@ export function buildCriticReviewPrompt(input: BuildCriticReviewPromptInput): Cr
 
 	const clarificationTexts: string[] = [];
 	for (const item of input.clarifications) {
-		const trimmed = item.text.trim();
-		if (trimmed.length > 0) {
-			clarificationTexts.push(trimmed);
+		if (hasNonWhitespace(item.text)) {
+			clarificationTexts.push(item.text);
 		}
 		if (item.images !== undefined) {
 			images.push(...item.images);
@@ -223,12 +224,16 @@ export function buildCriticFormulatePrompt(
 		instruction = getLocaleMessages(options?.criticLanguage).formulateFollowup;
 	}
 
+	const querySection = hasNonWhitespace(userQuery)
+		? `${prompts.userQueryHeader}\n${userQuery}`
+		: prompts.userQueryHeader;
+
 	return {
-		text: `${prompts.userQueryHeader}\n${userQuery.trim()}\n\n${instruction}`,
+		text: `${querySection}\n\n${instruction}`,
 		images: images !== undefined ? [...images] : [],
 	};
 }
 
 export function formatCritiqueMessage(prompts: ActorCriticPromptsConfig, followUp: string): string {
-	return `${prompts.critiqueHeader}\n${followUp.trim()}`;
+	return `${prompts.critiqueHeader}\n${followUp}`;
 }

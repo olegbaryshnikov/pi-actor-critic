@@ -254,5 +254,68 @@ describe("prompts and message squashing", () => {
 			`# Запрос пользователя\nalso export formatUrl\n\n${LOCALE_DICTIONARIES.ru.formulateFollowup}`,
 		);
 		expect(formulateSubsequent.text).not.toContain("English");
+		expect(formulateSubsequent.text).not.toContain(LOCALE_DICTIONARIES.ru.clarityInstruction);
+		expect(formulateFirst.text).toContain(LOCALE_DICTIONARIES.ru.clarityInstruction);
+		expect(criticFirst.text).toContain(LOCALE_DICTIONARIES.ru.clarityInstruction);
+		expect(criticSecond.text).not.toContain(LOCALE_DICTIONARIES.ru.clarityInstruction);
+	});
+
+	it("preserves leading/trailing whitespace and whitespace-sensitive code blocks verbatim while ignoring whitespace-only blocks", () => {
+		const pythonAndMakefileOutput =
+			"  def compute(x):\n      if x > 0:\n          return x * 2\n\n\tall:\n\t\t@echo 'tab-indented'  \n";
+		const trailingNewlineSummary = "  Compacted step with leading/trailing spaces   \n";
+
+		const entries: ProjectedSessionEntry[] = [
+			makeEntry("compaction-ws", [
+				{
+					role: "compactionSummary",
+					summary: trailingNewlineSummary,
+					tokensBefore: 10_000,
+					timestamp: Date.now(),
+				},
+			]),
+			makeEntry("empty-ws", [fauxAssistantMessage("   \n\t  ")]),
+			makeEntry("code-ws", [fauxAssistantMessage(pythonAndMakefileOutput)]),
+		];
+
+		const squashed = squashIterationEntries(entries, null);
+		expect(squashed).toBe(`${trailingNewlineSummary}\n\n${pythonAndMakefileOutput}`);
+
+		const paddedTask = "  Preserve Makefile tabs:\n\tbuild:\n\t\tcc main.c  \n";
+		const paddedClarification = "   Keep 4-space Python indent:\n    pass   \n";
+
+		// applyActorInitialLanguage must NOT strip leading or trailing whitespace from text
+		expect(applyActorInitialLanguage(paddedTask, "en")).toBe(
+			`${paddedTask}\n\nRespond in English.`,
+		);
+		expect(applyActorInitialLanguage("   \n\t ", "en")).toBe("Respond in English.");
+
+		const review = buildCriticReviewPrompt({
+			prompts: DEFAULT_PROMPTS,
+			initialTask: paddedTask,
+			squashedOutput: squashed,
+			includeCriticTask: true,
+			clarifications: [{ text: "   \n  " }, { text: paddedClarification }],
+		});
+
+		expect(review.text).toBe(
+			[
+				`${DEFAULT_PROMPTS.taskHeader}\n${paddedTask}`,
+				`${DEFAULT_PROMPTS.clarificationHeader}\n${paddedClarification}`,
+				`${DEFAULT_PROMPTS.outputHeader}\n${squashed}`,
+				DEFAULT_PROMPTS.criticTask,
+			].join("\n\n"),
+		);
+
+		const paddedQuery = "  \tindent-sensitive query  \n";
+		const formulate = buildCriticFormulatePrompt(DEFAULT_PROMPTS, paddedQuery, undefined, true);
+		expect(formulate.text).toBe(
+			`${DEFAULT_PROMPTS.userQueryHeader}\n${paddedQuery}\n\n${DEFAULT_PROMPTS.formulateTask}`,
+		);
+
+		const paddedFollowUp = "  \tif err != nil {\n  \t\treturn err\n  \t}  \n";
+		expect(formatCritiqueMessage(DEFAULT_PROMPTS, paddedFollowUp)).toBe(
+			`${DEFAULT_PROMPTS.critiqueHeader}\n${paddedFollowUp}`,
+		);
 	});
 });
