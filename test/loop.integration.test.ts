@@ -537,6 +537,17 @@ describe("pi-actor-critic end-to-end integration", () => {
 			(m) => m.role === "custom" && m.customType === CRITIQUE_MESSAGE_TYPE,
 		);
 		expect(critiques.length).toBe(1);
+
+		// Disabling via /actor-critic off skips Critic completely on subsequent prompts
+		await harness.session.prompt("/actor-critic off");
+		harness.actorFaux.setResponses([
+			() => {
+				actorCalls += 1;
+				return fauxAssistantMessage("Single pass without Critic.");
+			},
+		]);
+		await harness.session.prompt("Run without critic");
+		expect(actorCalls).toBe(3);
 	});
 
 	it("loads cleanly in the installed pi CLI binary via jiti with all extension flags registered", () => {

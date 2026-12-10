@@ -72,7 +72,7 @@ Example `.pi/actor-critic.json`:
 - `/actor-critic [status | on | off | framing <user|critique> | mid-task <critic|actor> | formulate <on|off> | max <n>]`
 - `/critic <message>` — Queue or steer a clarification exclusively to the Critic
 
-## Development
+## Development & Verification
 
 ```bash
 npm install
@@ -81,3 +81,15 @@ npm test        # Vitest unit, SDK integration, and CLI end-to-end tests
 ```
 
 Git hooks (`husky` + `lint-staged`) automatically run Biome formatting/linting and `tsc --noEmit` on `pre-commit`, and full checks + tests on `pre-push`.
+
+### Test Coverage vs. Live LLM APIs
+
+- **Unit tests (`test/prompts.test.ts`, `test/config.test.ts`)**: Deterministic verification of assistant message squashing across turns and mid-iteration compaction boundaries, first-dialog-only prompt construction, and layered config validation/trust rules.
+- **Mocked-LLM integration & CLI tests (`test/loop.integration.test.ts`)**: Execute against real `@earendil-works/pi-coding-agent` `AgentSession` instances, real built-in workspace tools (`read`, `write`, `ls`, `finish_task`) in temporary directories, real `.jsonl` session persistence, and the installed `pi` CLI binary (`pi -p -e ...`), using `@earendil-works/pi-ai` `fauxProvider` to script deterministic Actor and Critic model responses rather than calling external live LLM APIs.
+
+## Known Limitations
+
+- **Critic extension isolation**: The Critic `AgentSession` runs with `noExtensions: true` to prevent recursive Actor-Critic loops and side-effecting hooks, so the Critic only uses `pi` built-in inspection tools (`read`, `bash`, `grep`, `find`, `ls`) plus `finish_task` rather than third-party extension-registered tools.
+- **Pre-settlement abort signal**: `pi`'s `agent_before_settle` hook does not expose an `AbortSignal` when `session.abort()` is triggered mid-review; if aborted during Critic review, `pi` marks `_abortDuringBeforeSettle` and discards any queued follow-up on settlement (or `/actor-critic off` aborts the Critic session directly).
+- **Non-trusted project configs**: Project-local `.pi/actor-critic.json` files are ignored when `ctx.isProjectTrusted()` is `false` to prevent untrusted repositories from overriding Critic tools, models, or prompts.
+

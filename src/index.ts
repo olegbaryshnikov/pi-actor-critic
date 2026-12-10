@@ -353,6 +353,7 @@ export function createActorCriticExtension(
 					runtimeOverrides = { ...runtimeOverrides, enabled: sub === "on" };
 					if (sub === "off") {
 						resetLoopTransientState();
+						await critic.abort();
 					}
 				} else if (sub === "framing") {
 					if (!isFollowupFraming(arg)) {
