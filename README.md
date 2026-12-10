@@ -6,12 +6,12 @@ Minimalist Actor-Critic loop extension for [`pi`](https://pi.dev) (`@earendil-wo
 
 `pi-actor-critic` maintains two persistent, continuous sessions in the same working directory — a coding **Actor** (the main `pi` session) and a repo-inspecting **Critic** — driven by minimal default prompts that rely on native model intelligence:
 
-1. **Squashed iteration handoff**: At the end of each Actor iteration, its assistant text messages (including any in-session compaction summary produced during that iteration) are squashed into a single block and passed to the Critic.
+1. **Squashed iteration handoff**: At the end of each Actor iteration, its assistant text messages (including any in-session compaction summary produced during that iteration) are squashed into a single block verbatim and passed to the Critic.
 2. **Repo-inspecting Critic**: Running in the same `cwd` with inspection tools (`read`, `bash`, `grep`, `find`, `ls`), the Critic verifies task execution, code, tests, and repository state against the task objectives.
 3. **Autonomous verdict**: The Critic either concludes the loop by calling `finish_task` or writes a follow-up prompt for the Actor — framed either transparently as an ordinary user message (`"user"`) or explicitly labeled as agent critique (`"critique"`).
 4. **Mid-task user clarifications**: User messages submitted while the loop is active route exclusively to the Critic alongside subsequent squashed outputs (or steer the Critic immediately if it is mid-review), steering follow-ups without directly interrupting the Actor.
 5. **Optional Critic task formulation**: When `formulateTaskWithCritic` is enabled, the Critic inspects the repo and formulates the concrete initial task prompt for the Actor from the user's query.
-6. **First-dialog-only task delivery**: Both sessions are continuous ordinary agent-user dialogs. The task description is given to Actor and Critic **only** in the first dialog — never stored in session state and never re-injected on later turns.
+6. **First-dialog-only task & language setup**: Both sessions are continuous ordinary agent-user dialogs. The task description and any configured language preference are delivered **only** in the first dialog — never stored in session state and never re-injected on later turns.
 
 ## Installation
 
@@ -26,36 +26,38 @@ pi -e ./src/index.ts
 ## Configuration
 
 Configuration merges in precedence order:
-1. Built-in defaults
+1. Built-in defaults (`actorLanguage` and `criticLanguage` omitted → default English prompts with no extra language instructions)
 2. Global config: `~/.pi/agent/actor-critic.json`
 3. Trusted project config: `.pi/actor-critic.json`
 4. Programmatic options (`createActorCriticExtension({ config })`)
 5. CLI flags
 6. In-session `/actor-critic` command overrides
 
-Example `.pi/actor-critic.json`:
+Example `.pi/actor-critic.json` (mixed-language setup — Actor in English, Critic in Russian):
 
 ```json
 {
 	"enabled": true,
-	"followupFraming": "user",
+	"followupFraming": "critique",
 	"midTaskInputTarget": "critic",
 	"formulateTaskWithCritic": false,
 	"maxIterations": 10,
+	"actorLanguage": "en",
+	"criticLanguage": "ru",
 	"criticModel": "anthropic/claude-sonnet-4-6",
 	"criticThinkingLevel": "medium",
-	"criticTools": ["read", "bash", "grep", "find", "ls"],
-	"prompts": {
-		"taskHeader": "# Task other agent is doing",
-		"outputHeader": "# Its output",
-		"clarificationHeader": "# User clarification",
-		"criticTask": "You are in the same working dir. Verify implementation correctness and write a follow-up, or call finish_task when the task is finished.",
-		"userQueryHeader": "# User query",
-		"formulateTask": "You are in the same working dir. Formulate the task for the other coding agent from this query (afterwards verify its output and write follow-ups or call finish_task), or call finish_task if nothing needs to be done.",
-		"critiqueHeader": "# Agent critique"
-	}
+	"criticTools": ["read", "bash", "grep", "find", "ls"]
 }
 ```
+
+### Independent Actor & Critic Languages (`actorLanguage` / `criticLanguage`)
+
+- **Supported canonical locales**: `en` (English), `ru` (Russian), `zh-CN` (Simplified Chinese), `es` (Spanish), `pt` (Portuguese), `fr` (French), `de` (German), `ja` (Japanese), `ko` (Korean), `ar` (Arabic), `hi` (Hindi).
+- **Recipient-based localization**: Plugin-generated headings and instructions are localized for the **recipient** of each message (`criticLanguage` for Critic task/output/clarification/query headings and verification/formulation instructions; `actorLanguage` for Actor's initial language preference and `# Agent critique` heading). Explicit `prompts.*` overrides take precedence over dictionary defaults.
+- **Cross-language handoff**: When `actorLanguage` is set, Critic's initial setup minimally instructs it to write Actor-facing formulated tasks and follow-ups in `actorLanguage` even when `criticLanguage` differs.
+- **Verbatim content & stable identifiers**: Original user prompts, clarifications, squashed Actor output, code, file paths, and machine identifiers (`finish_task`) are preserved verbatim without translation or rewriting.
+- **Locale normalization, regional variants & validation**: Tags are case-insensitive and normalize `_` to `-` (e.g. `en_US`, `pt-BR`, `zh-Hans`, `zh`). Regional and script variants fall back by primary language subtag to the canonical supported locale (`en-GB` → `en`, `es-419` → `es`, `zh` / `zh-*` → `zh-CN`). Setting `null` in JSON (or `default` in `/actor-critic`) clears an inherited language setting. Malformed tags or unsupported primary languages (e.g. `it`, `123`, `""`) fail strict validation; invalid file configs emit a warning and fall back to lower valid layers.
+- **Preference semantics**: Language settings express prompt-level preferences and do not hard-enforce model output compliance.
 
 ### CLI Flags
 
@@ -64,12 +66,14 @@ Example `.pi/actor-critic.json`:
 - `--mid-task-target <critic|actor>` — Route mid-task user inputs exclusively to Critic or directly to Actor
 - `--formulate-task` — Have Critic formulate Actor's initial task from the user query
 - `--max-iterations <n>` — Cap Critic follow-up iterations per task (`0` = unlimited)
+- `--actor-language <locale>` — Language preference for Actor and Actor-addressed headings
+- `--critic-language <locale>` — Language preference for Critic and Critic-addressed prompts
 - `--critic-model <provider/model>` — Override model used by Critic (defaults to Actor's model)
 - `--critic-thinking <level>` — Override thinking level for Critic (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`)
 
 ### Slash Commands
 
-- `/actor-critic [status | on | off | framing <user|critique> | mid-task <critic|actor> | formulate <on|off> | max <n>]`
+- `/actor-critic [status | on | off | framing <user|critique> | mid-task <critic|actor> | formulate <on|off> | actor-lang <locale|default> | critic-lang <locale|default> | max <n>]`
 - `/critic <message>` — Queue or steer a clarification exclusively to the Critic
 
 ## Development & Verification
@@ -84,12 +88,12 @@ Git hooks (`husky` + `lint-staged`) automatically run Biome formatting/linting a
 
 ### Test Coverage vs. Live LLM APIs
 
-- **Unit tests (`test/prompts.test.ts`, `test/config.test.ts`)**: Deterministic verification of assistant message squashing across turns and mid-iteration compaction boundaries, first-dialog-only prompt construction, and layered config validation/trust rules.
-- **Mocked-LLM integration & CLI tests (`test/loop.integration.test.ts`)**: Execute against real `@earendil-works/pi-coding-agent` `AgentSession` instances, real built-in workspace tools (`read`, `write`, `ls`, `finish_task`) in temporary directories, real `.jsonl` session persistence, and the installed `pi` CLI binary (`pi -p -e ...`), using `@earendil-works/pi-ai` `fauxProvider` to script deterministic Actor and Critic model responses rather than calling external live LLM APIs.
+- **Unit tests (`test/i18n.test.ts`, `test/prompts.test.ts`, `test/config.test.ts`)**: Deterministic verification of locale resolution, 11-locale dictionary completeness, recipient-based localized prompt construction, assistant message squashing across turns and mid-iteration compaction boundaries, first-dialog-only setup, and layered config validation/trust rules.
+- **Mocked-LLM integration & CLI tests (`test/loop.integration.test.ts`)**: Execute against real `@earendil-works/pi-coding-agent` `AgentSession` instances, real built-in workspace tools (`read`, `write`, `ls`, `finish_task`) in temporary directories, real `.jsonl` session persistence, mixed-language loops, and the installed `pi` CLI binary (`pi -p -e ...`), using `@earendil-works/pi-ai` `fauxProvider` to script deterministic Actor and Critic model responses. They verify prompt localization and routing mechanics rather than real-model language compliance against external live LLM APIs.
 
 ## Known Limitations
 
 - **Critic extension isolation**: The Critic `AgentSession` runs with `noExtensions: true` to prevent recursive Actor-Critic loops and side-effecting hooks, so the Critic only uses `pi` built-in inspection tools (`read`, `bash`, `grep`, `find`, `ls`) plus `finish_task` rather than third-party extension-registered tools.
 - **Pre-settlement abort signal**: `pi`'s `agent_before_settle` hook does not expose an `AbortSignal` when `session.abort()` is triggered mid-review; if aborted during Critic review, `pi` marks `_abortDuringBeforeSettle` and discards any queued follow-up on settlement (or `/actor-critic off` aborts the Critic session directly).
-- **Non-trusted project configs**: Project-local `.pi/actor-critic.json` files are ignored when `ctx.isProjectTrusted()` is `false` to prevent untrusted repositories from overriding Critic tools, models, or prompts.
-
+- **Non-trusted project configs**: Project-local `.pi/actor-critic.json` files are ignored when `ctx.isProjectTrusted()` is `false` to prevent untrusted repositories from overriding Critic tools, models, languages, or prompts.
+- **Prompt-level language preference**: `actorLanguage` and `criticLanguage` localize plugin-generated prompt fragments and request communication languages on initial session setup, but actual output language adherence depends on the underlying model.

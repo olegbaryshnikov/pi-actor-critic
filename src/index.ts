@@ -21,8 +21,10 @@ import {
 	registerExtensionFlags,
 } from "./config.ts";
 import { CriticRunner } from "./critic.ts";
+import { SUPPORTED_LOCALES, getLocaleMessages, resolveLocale } from "./i18n.ts";
 import {
 	type CriticClarification,
+	applyActorInitialLanguage,
 	buildCriticFormulatePrompt,
 	buildCriticReviewPrompt,
 	formatCritiqueMessage,
@@ -61,6 +63,21 @@ export {
 	resolveCriticModel,
 } from "./critic.ts";
 export {
+	buildActorLanguageInstruction,
+	buildCriticLanguageInstruction,
+	getLocaleMessages,
+	isSupportedLocale,
+	LOCALE_DICTIONARIES,
+	type LocaleMessages,
+	type LocalePromptsSubset,
+	resolveLocale,
+	resolveLocalizedPrompts,
+	SUPPORTED_LOCALES,
+	type SupportedLocale,
+} from "./i18n.ts";
+export {
+	applyActorInitialLanguage,
+	type BuildCriticFormulatePromptOptions,
 	type BuildCriticReviewPromptInput,
 	buildCriticFormulatePrompt,
 	buildCriticReviewPrompt,
@@ -86,6 +103,7 @@ export interface ActorCriticExtensionOptions {
 interface PersistedState {
 	readonly criticSessionFile?: string | undefined;
 	readonly firstDialogCompleted: boolean;
+	readonly criticDialogStarted?: boolean | undefined;
 	readonly runtimeOverrides?: PartialActorCriticConfig | undefined;
 }
 
@@ -107,6 +125,7 @@ interface CritiqueMessageDetails {
 interface RawPersistedState {
 	readonly criticSessionFile?: unknown;
 	readonly firstDialogCompleted?: unknown;
+	readonly criticDialogStarted?: unknown;
 	readonly runtimeOverrides?: unknown;
 }
 
@@ -124,6 +143,10 @@ function parsePersistedState(raw: unknown): PersistedState | undefined {
 			? record.criticSessionFile
 			: undefined;
 	const firstDialogCompleted = record.firstDialogCompleted === true;
+	const criticDialogStarted =
+		typeof record.criticDialogStarted === "boolean"
+			? record.criticDialogStarted
+			: firstDialogCompleted;
 
 	let runtimeOverrides: PartialActorCriticConfig | undefined;
 	if (record.runtimeOverrides !== undefined) {
@@ -137,6 +160,7 @@ function parsePersistedState(raw: unknown): PersistedState | undefined {
 	return {
 		criticSessionFile,
 		firstDialogCompleted,
+		criticDialogStarted,
 		runtimeOverrides,
 	};
 }
@@ -151,6 +175,8 @@ const SUBCOMMANDS = [
 	"mid-task actor",
 	"formulate on",
 	"formulate off",
+	"actor-lang ",
+	"critic-lang ",
 	"max ",
 ] as const;
 
@@ -218,7 +244,8 @@ export function createActorCriticExtension(
 				}
 				critic.restoreState({
 					criticSessionFile: latestPersisted.criticSessionFile,
-					hasStartedDialog: latestPersisted.firstDialogCompleted,
+					hasStartedDialog:
+						latestPersisted.criticDialogStarted ?? latestPersisted.firstDialogCompleted,
 				});
 			} else {
 				const hasPriorConversation = ctx.sessionManager
@@ -239,6 +266,7 @@ export function createActorCriticExtension(
 			const data: PersistedState = {
 				criticSessionFile: critic.sessionFile,
 				firstDialogCompleted: !firstDialogPending,
+				criticDialogStarted: critic.hasStartedDialog,
 				...(Object.keys(runtimeOverrides).length > 0 ? { runtimeOverrides } : {}),
 			};
 			pi.appendEntry(STATE_ENTRY_TYPE, data);
@@ -320,7 +348,7 @@ export function createActorCriticExtension(
 
 		pi.registerCommand("actor-critic", {
 			description:
-				"Inspect or configure Actor-Critic loop (status | on | off | framing <user|critique> | mid-task <critic|actor> | formulate <on|off> | max <n>)",
+				"Inspect or configure Actor-Critic loop (status | on | off | framing <user|critique> | mid-task <critic|actor> | formulate <on|off> | actor-lang <locale|default> | critic-lang <locale|default> | max <n>)",
 			getArgumentCompletions: (prefix: string): AutocompleteItem[] | null => {
 				const matches = SUBCOMMANDS.filter((cmd) => cmd.startsWith(prefix)).map((cmd) => ({
 					value: cmd,
@@ -337,6 +365,8 @@ export function createActorCriticExtension(
 						`midTaskInputTarget: ${config.midTaskInputTarget}`,
 						`formulateTaskWithCritic: ${String(config.formulateTaskWithCritic)}`,
 						`maxIterations: ${String(config.maxIterations)}`,
+						`actorLanguage: ${config.actorLanguage ?? "(default)"}`,
+						`criticLanguage: ${config.criticLanguage ?? "(default)"}`,
 						`criticModel: ${config.criticModel ?? "(same as actor)"}`,
 						`criticSession: ${critic.sessionFile ?? (critic.session !== undefined ? "in-memory" : "not started")}`,
 						`loopActive: ${String(loopActive)} (iteration ${String(iterationCount)})`,
@@ -382,6 +412,27 @@ export function createActorCriticExtension(
 						...runtimeOverrides,
 						formulateTaskWithCritic: arg === "on",
 					};
+				} else if (sub === "actor-lang" || sub === "critic-lang") {
+					const fieldName = sub === "actor-lang" ? "actorLanguage" : "criticLanguage";
+					if (arg === undefined) {
+						ctx.ui.notify(
+							`Usage: /actor-critic ${sub} <${SUPPORTED_LOCALES.join("|")}|default>`,
+							"warning",
+						);
+						return;
+					}
+					if (arg === "default" || arg === "off") {
+						runtimeOverrides = { ...runtimeOverrides, [fieldName]: null };
+					} else {
+						try {
+							const resolved = resolveLocale(arg, fieldName);
+							runtimeOverrides = { ...runtimeOverrides, [fieldName]: resolved };
+						} catch (error) {
+							const msg = error instanceof Error ? error.message : String(error);
+							ctx.ui.notify(msg, "warning");
+							return;
+						}
+					}
 				} else if (sub === "max") {
 					const parsed = Number(arg);
 					if (arg === undefined || !Number.isInteger(parsed) || parsed < 0) {
@@ -478,9 +529,6 @@ export function createActorCriticExtension(
 			loopActive = true;
 			iterationCount = 0;
 
-			const isFirstDialog = firstDialogPending;
-			firstDialogPending = false;
-
 			if (config.formulateTaskWithCritic) {
 				const includeInstruction = !critic.hasStartedDialog;
 				const formulatePayload = buildCriticFormulatePrompt(
@@ -488,6 +536,10 @@ export function createActorCriticExtension(
 					event.text,
 					event.images,
 					includeInstruction,
+					{
+						criticLanguage: config.criticLanguage,
+						actorLanguage: config.actorLanguage,
+					},
 				);
 
 				updateStatusUi(ctx, "Critic formulating");
@@ -510,9 +562,8 @@ export function createActorCriticExtension(
 					}
 				}
 
-				persistState();
-
 				if (decision.kind === "aborted_or_error") {
+					persistState();
 					resetLoopTransientState();
 					updateStatusUi(ctx);
 					if (ctx.hasUI) {
@@ -522,9 +573,13 @@ export function createActorCriticExtension(
 				}
 
 				if (decision.kind === "finished") {
+					persistState();
 					resetLoopTransientState();
 					updateStatusUi(ctx);
-					const note = decision.assistantText || decision.summary || "Task finished.";
+					const fallbackNote = getLocaleMessages(
+						config.actorLanguage ?? config.criticLanguage,
+					).taskFinishedNote;
+					const note = decision.assistantText || decision.summary || fallbackNote;
 					pi.sendMessage(
 						{
 							customType: CRITIQUE_MESSAGE_TYPE,
@@ -536,27 +591,47 @@ export function createActorCriticExtension(
 					return { action: "handled" };
 				}
 
+				const isActorFirstDialog = firstDialogPending;
+				firstDialogPending = false;
+				persistState();
+
+				const actorPromptText = isActorFirstDialog
+					? applyActorInitialLanguage(decision.followUp, config.actorLanguage)
+					: decision.followUp;
+
 				updateStatusUi(ctx);
 				return {
 					action: "transform",
-					text: decision.followUp,
+					text: actorPromptText,
 					...(event.images !== undefined ? { images: [...event.images] } : {}),
 				};
 			}
 
 			// Without Critic task formulation:
 			// Pass task description ONLY in the first dialog; subsequent idle prompts go as a one-time user update.
-			if (isFirstDialog) {
+			const isActorFirstDialog = firstDialogPending;
+			firstDialogPending = false;
+
+			if (isActorFirstDialog) {
 				transientInitialTask = {
 					text: event.text,
 					images: event.images,
 				};
-			} else {
-				pendingClarifications.push({
-					text: event.text,
-					images: event.images,
-				});
+				updateStatusUi(ctx);
+				if (config.actorLanguage !== undefined) {
+					return {
+						action: "transform",
+						text: applyActorInitialLanguage(event.text, config.actorLanguage),
+						...(event.images !== undefined ? { images: [...event.images] } : {}),
+					};
+				}
+				return { action: "continue" };
 			}
+
+			pendingClarifications.push({
+				text: event.text,
+				images: event.images,
+			});
 
 			updateStatusUi(ctx);
 			return { action: "continue" };
@@ -582,9 +657,11 @@ export function createActorCriticExtension(
 				return undefined;
 			}
 
+			const emptyPlaceholder = getLocaleMessages(config.criticLanguage).emptyOutputPlaceholder;
 			const squashedOutput = squashIterationEntries(
 				event.context.contextEntries,
 				iterationStartLeafId,
+				emptyPlaceholder,
 			);
 
 			// Consume transient first-dialog task & mid-task clarifications immediately — never retain task text.
@@ -613,6 +690,8 @@ export function createActorCriticExtension(
 				initialImages: isCriticFirstDialog ? consumedTask?.images : undefined,
 				includeCriticTask: isCriticFirstDialog,
 				clarifications: mergedClarifications,
+				criticLanguage: config.criticLanguage,
+				actorLanguage: config.actorLanguage,
 			});
 
 			updateStatusUi(ctx, "Critic reviewing");

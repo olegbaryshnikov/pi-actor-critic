@@ -2,9 +2,18 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { CONFIG_DIR_NAME, type ExtensionAPI, getAgentDir } from "@earendil-works/pi-coding-agent";
+import {
+	FINISH_TASK_TOOL_NAME,
+	type LocalePromptsSubset,
+	SUPPORTED_LOCALES,
+	type SupportedLocale,
+	resolveLocale,
+	resolveLocalizedPrompts,
+} from "./i18n.ts";
+
+export { FINISH_TASK_TOOL_NAME };
 
 export const CONFIG_FILE_NAME = "actor-critic.json";
-export const FINISH_TASK_TOOL_NAME = "finish_task";
 
 export const FOLLOWUP_FRAMINGS = ["user", "critique"] as const;
 export type FollowupFraming = (typeof FOLLOWUP_FRAMINGS)[number];
@@ -22,15 +31,7 @@ export const THINKING_LEVELS = [
 	"max",
 ] as const satisfies readonly ThinkingLevel[];
 
-export interface ActorCriticPromptsConfig {
-	readonly taskHeader: string;
-	readonly outputHeader: string;
-	readonly clarificationHeader: string;
-	readonly criticTask: string;
-	readonly userQueryHeader: string;
-	readonly formulateTask: string;
-	readonly critiqueHeader: string;
-}
+export type ActorCriticPromptsConfig = LocalePromptsSubset;
 
 export interface ActorCriticConfig {
 	readonly enabled: boolean;
@@ -38,6 +39,8 @@ export interface ActorCriticConfig {
 	readonly midTaskInputTarget: MidTaskInputTarget;
 	readonly formulateTaskWithCritic: boolean;
 	readonly maxIterations: number;
+	readonly actorLanguage: SupportedLocale | undefined;
+	readonly criticLanguage: SupportedLocale | undefined;
 	readonly criticModel: string | undefined;
 	readonly criticThinkingLevel: ThinkingLevel | undefined;
 	readonly criticTools: readonly string[];
@@ -50,21 +53,18 @@ export interface PartialActorCriticConfig {
 	readonly midTaskInputTarget?: MidTaskInputTarget | undefined;
 	readonly formulateTaskWithCritic?: boolean | undefined;
 	readonly maxIterations?: number | undefined;
+	readonly actorLanguage?: string | null | undefined;
+	readonly criticLanguage?: string | null | undefined;
 	readonly criticModel?: string | undefined;
 	readonly criticThinkingLevel?: ThinkingLevel | undefined;
 	readonly criticTools?: readonly string[] | undefined;
 	readonly prompts?: Partial<ActorCriticPromptsConfig> | undefined;
 }
 
-export const DEFAULT_PROMPTS: ActorCriticPromptsConfig = {
-	taskHeader: "# Task other agent is doing",
-	outputHeader: "# Its output",
-	clarificationHeader: "# User clarification",
-	criticTask: `You are in the same working dir. Verify implementation correctness and write a follow-up, or call ${FINISH_TASK_TOOL_NAME} when the task is finished.`,
-	userQueryHeader: "# User query",
-	formulateTask: `You are in the same working dir. Formulate the task for the other coding agent from this query (afterwards verify its output and write follow-ups or call ${FINISH_TASK_TOOL_NAME}), or call ${FINISH_TASK_TOOL_NAME} if nothing needs to be done.`,
-	critiqueHeader: "# Agent critique",
-};
+export const DEFAULT_PROMPTS: ActorCriticPromptsConfig = resolveLocalizedPrompts(
+	undefined,
+	undefined,
+);
 
 export const DEFAULT_CRITIC_TOOLS: readonly string[] = ["read", "bash", "grep", "find", "ls"];
 
@@ -74,6 +74,8 @@ export const DEFAULT_CONFIG: ActorCriticConfig = {
 	midTaskInputTarget: "critic",
 	formulateTaskWithCritic: false,
 	maxIterations: 10,
+	actorLanguage: undefined,
+	criticLanguage: undefined,
 	criticModel: undefined,
 	criticThinkingLevel: undefined,
 	criticTools: DEFAULT_CRITIC_TOOLS,
@@ -87,6 +89,8 @@ export const EXTENSION_FLAGS = {
 	midTaskTarget: "mid-task-target",
 	formulateTask: "formulate-task",
 	maxIterations: "max-iterations",
+	actorLanguage: "actor-language",
+	criticLanguage: "critic-language",
 	criticModel: "critic-model",
 	criticThinking: "critic-thinking",
 } as const;
@@ -119,6 +123,8 @@ interface RawConfigRecord {
 	readonly midTaskInputTarget?: unknown;
 	readonly formulateTaskWithCritic?: unknown;
 	readonly maxIterations?: unknown;
+	readonly actorLanguage?: unknown;
+	readonly criticLanguage?: unknown;
 	readonly criticModel?: unknown;
 	readonly criticThinkingLevel?: unknown;
 	readonly criticTools?: unknown;
@@ -148,6 +154,19 @@ function parseNonNegativeInt(value: unknown, fieldName: string): number {
 		throw new Error(`Invalid "${fieldName}": expected non-negative integer`);
 	}
 	return value;
+}
+
+function parseOptionalLanguageField(
+	value: unknown,
+	fieldName: string,
+): SupportedLocale | null | undefined {
+	if (value === undefined) {
+		return undefined;
+	}
+	if (value === null) {
+		return null;
+	}
+	return resolveLocale(value, fieldName);
 }
 
 export function parsePartialConfig(raw: unknown): PartialActorCriticConfig {
@@ -181,6 +200,9 @@ export function parsePartialConfig(raw: unknown): PartialActorCriticConfig {
 		maxIterationsRaw !== undefined
 			? parseNonNegativeInt(maxIterationsRaw, "maxIterations")
 			: undefined;
+
+	const actorLanguage = parseOptionalLanguageField(record.actorLanguage, "actorLanguage");
+	const criticLanguage = parseOptionalLanguageField(record.criticLanguage, "criticLanguage");
 
 	const criticModelRaw = record.criticModel;
 	const criticModel =
@@ -255,6 +277,8 @@ export function parsePartialConfig(raw: unknown): PartialActorCriticConfig {
 		midTaskInputTarget,
 		formulateTaskWithCritic,
 		maxIterations,
+		actorLanguage,
+		criticLanguage,
 		criticModel,
 		criticThinkingLevel: criticThinkingRaw,
 		criticTools,
@@ -262,48 +286,126 @@ export function parsePartialConfig(raw: unknown): PartialActorCriticConfig {
 	};
 }
 
+function extractExplicitPromptOverrides(
+	base: ActorCriticConfig,
+): Partial<ActorCriticPromptsConfig> {
+	const baseDefaults = resolveLocalizedPrompts(base.actorLanguage, base.criticLanguage);
+	return {
+		...(base.prompts.taskHeader !== baseDefaults.taskHeader
+			? { taskHeader: base.prompts.taskHeader }
+			: {}),
+		...(base.prompts.outputHeader !== baseDefaults.outputHeader
+			? { outputHeader: base.prompts.outputHeader }
+			: {}),
+		...(base.prompts.clarificationHeader !== baseDefaults.clarificationHeader
+			? { clarificationHeader: base.prompts.clarificationHeader }
+			: {}),
+		...(base.prompts.criticTask !== baseDefaults.criticTask
+			? { criticTask: base.prompts.criticTask }
+			: {}),
+		...(base.prompts.userQueryHeader !== baseDefaults.userQueryHeader
+			? { userQueryHeader: base.prompts.userQueryHeader }
+			: {}),
+		...(base.prompts.formulateTask !== baseDefaults.formulateTask
+			? { formulateTask: base.prompts.formulateTask }
+			: {}),
+		...(base.prompts.critiqueHeader !== baseDefaults.critiqueHeader
+			? { critiqueHeader: base.prompts.critiqueHeader }
+			: {}),
+	};
+}
+
 export function mergeConfigs(
 	base: ActorCriticConfig,
 	...layers: readonly (PartialActorCriticConfig | undefined)[]
 ): ActorCriticConfig {
-	let result: ActorCriticConfig = {
-		...base,
-		criticTools: [...base.criticTools],
-		prompts: { ...base.prompts },
-	};
+	let enabled = base.enabled;
+	let followupFraming = base.followupFraming;
+	let midTaskInputTarget = base.midTaskInputTarget;
+	let formulateTaskWithCritic = base.formulateTaskWithCritic;
+	let maxIterations = base.maxIterations;
+	let actorLanguage = base.actorLanguage;
+	let criticLanguage = base.criticLanguage;
+	let criticModel = base.criticModel;
+	let criticThinkingLevel = base.criticThinkingLevel;
+	let criticTools: readonly string[] = [...base.criticTools];
+	let promptOverrides: Partial<ActorCriticPromptsConfig> = extractExplicitPromptOverrides(base);
 
 	for (const layer of layers) {
 		if (layer === undefined) {
 			continue;
 		}
-		const nextPrompts: ActorCriticPromptsConfig =
-			layer.prompts === undefined
-				? result.prompts
-				: {
-						taskHeader: layer.prompts.taskHeader ?? result.prompts.taskHeader,
-						outputHeader: layer.prompts.outputHeader ?? result.prompts.outputHeader,
-						clarificationHeader:
-							layer.prompts.clarificationHeader ?? result.prompts.clarificationHeader,
-						criticTask: layer.prompts.criticTask ?? result.prompts.criticTask,
-						userQueryHeader: layer.prompts.userQueryHeader ?? result.prompts.userQueryHeader,
-						formulateTask: layer.prompts.formulateTask ?? result.prompts.formulateTask,
-						critiqueHeader: layer.prompts.critiqueHeader ?? result.prompts.critiqueHeader,
-					};
-
-		result = {
-			enabled: layer.enabled ?? result.enabled,
-			followupFraming: layer.followupFraming ?? result.followupFraming,
-			midTaskInputTarget: layer.midTaskInputTarget ?? result.midTaskInputTarget,
-			formulateTaskWithCritic: layer.formulateTaskWithCritic ?? result.formulateTaskWithCritic,
-			maxIterations: layer.maxIterations ?? result.maxIterations,
-			criticModel: layer.criticModel ?? result.criticModel,
-			criticThinkingLevel: layer.criticThinkingLevel ?? result.criticThinkingLevel,
-			criticTools: layer.criticTools !== undefined ? [...layer.criticTools] : result.criticTools,
-			prompts: nextPrompts,
-		};
+		if (layer.enabled !== undefined) {
+			enabled = layer.enabled;
+		}
+		if (layer.followupFraming !== undefined) {
+			followupFraming = layer.followupFraming;
+		}
+		if (layer.midTaskInputTarget !== undefined) {
+			midTaskInputTarget = layer.midTaskInputTarget;
+		}
+		if (layer.formulateTaskWithCritic !== undefined) {
+			formulateTaskWithCritic = layer.formulateTaskWithCritic;
+		}
+		if (layer.maxIterations !== undefined) {
+			maxIterations = parseNonNegativeInt(layer.maxIterations, "maxIterations");
+		}
+		if (layer.actorLanguage === null) {
+			actorLanguage = undefined;
+		} else if (layer.actorLanguage !== undefined) {
+			actorLanguage = resolveLocale(layer.actorLanguage, "actorLanguage");
+		}
+		if (layer.criticLanguage === null) {
+			criticLanguage = undefined;
+		} else if (layer.criticLanguage !== undefined) {
+			criticLanguage = resolveLocale(layer.criticLanguage, "criticLanguage");
+		}
+		if (layer.criticModel !== undefined) {
+			criticModel = layer.criticModel;
+		}
+		if (layer.criticThinkingLevel !== undefined) {
+			criticThinkingLevel = layer.criticThinkingLevel;
+		}
+		if (layer.criticTools !== undefined) {
+			criticTools = [...layer.criticTools];
+		}
+		if (layer.prompts !== undefined) {
+			promptOverrides = {
+				...promptOverrides,
+				...(layer.prompts.taskHeader !== undefined ? { taskHeader: layer.prompts.taskHeader } : {}),
+				...(layer.prompts.outputHeader !== undefined
+					? { outputHeader: layer.prompts.outputHeader }
+					: {}),
+				...(layer.prompts.clarificationHeader !== undefined
+					? { clarificationHeader: layer.prompts.clarificationHeader }
+					: {}),
+				...(layer.prompts.criticTask !== undefined ? { criticTask: layer.prompts.criticTask } : {}),
+				...(layer.prompts.userQueryHeader !== undefined
+					? { userQueryHeader: layer.prompts.userQueryHeader }
+					: {}),
+				...(layer.prompts.formulateTask !== undefined
+					? { formulateTask: layer.prompts.formulateTask }
+					: {}),
+				...(layer.prompts.critiqueHeader !== undefined
+					? { critiqueHeader: layer.prompts.critiqueHeader }
+					: {}),
+			};
+		}
 	}
 
-	return result;
+	return {
+		enabled,
+		followupFraming,
+		midTaskInputTarget,
+		formulateTaskWithCritic,
+		maxIterations,
+		actorLanguage,
+		criticLanguage,
+		criticModel,
+		criticThinkingLevel,
+		criticTools,
+		prompts: resolveLocalizedPrompts(actorLanguage, criticLanguage, promptOverrides),
+	};
 }
 
 export function readConfigFileIfExists(filePath: string): PartialActorCriticConfig | undefined {
@@ -338,6 +440,14 @@ export function registerExtensionFlags(pi: ExtensionAPI): void {
 	});
 	pi.registerFlag(EXTENSION_FLAGS.maxIterations, {
 		description: "Maximum Critic follow-up iterations per task (0 = unlimited)",
+		type: "string",
+	});
+	pi.registerFlag(EXTENSION_FLAGS.actorLanguage, {
+		description: `Language preference for Actor (${SUPPORTED_LOCALES.join(", ")})`,
+		type: "string",
+	});
+	pi.registerFlag(EXTENSION_FLAGS.criticLanguage, {
+		description: `Language preference for Critic (${SUPPORTED_LOCALES.join(", ")})`,
 		type: "string",
 	});
 	pi.registerFlag(EXTENSION_FLAGS.criticModel, {
@@ -375,6 +485,18 @@ export function readFlagConfigLayer(pi: ExtensionAPI): PartialActorCriticConfig 
 		maxIterations = parseNonNegativeInt(parsed, `--${EXTENSION_FLAGS.maxIterations}`);
 	}
 
+	const actorLangFlag = pi.getFlag(EXTENSION_FLAGS.actorLanguage);
+	const actorLanguage =
+		actorLangFlag !== undefined
+			? resolveLocale(actorLangFlag, `--${EXTENSION_FLAGS.actorLanguage}`)
+			: undefined;
+
+	const criticLangFlag = pi.getFlag(EXTENSION_FLAGS.criticLanguage);
+	const criticLanguage =
+		criticLangFlag !== undefined
+			? resolveLocale(criticLangFlag, `--${EXTENSION_FLAGS.criticLanguage}`)
+			: undefined;
+
 	const modelFlag = pi.getFlag(EXTENSION_FLAGS.criticModel);
 	const criticModel =
 		typeof modelFlag === "string" && modelFlag.trim().length > 0 ? modelFlag.trim() : undefined;
@@ -392,6 +514,8 @@ export function readFlagConfigLayer(pi: ExtensionAPI): PartialActorCriticConfig 
 		midTaskInputTarget: targetFlag,
 		formulateTaskWithCritic,
 		maxIterations,
+		actorLanguage,
+		criticLanguage,
 		criticModel,
 		criticThinkingLevel: thinkingFlag,
 	};

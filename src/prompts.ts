@@ -1,9 +1,15 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ImageContent } from "@earendil-works/pi-ai";
 import type { ProjectedSessionEntry } from "@earendil-works/pi-coding-agent";
-import { type ActorCriticPromptsConfig, FINISH_TASK_TOOL_NAME } from "./config.ts";
+import type { ActorCriticPromptsConfig } from "./config.ts";
+import {
+	type SupportedLocale,
+	buildActorLanguageInstruction,
+	buildCriticLanguageInstruction,
+	getLocaleMessages,
+} from "./i18n.ts";
 
-export const EMPTY_OUTPUT_PLACEHOLDER = "(no assistant text output)";
+export const EMPTY_OUTPUT_PLACEHOLDER: string = getLocaleMessages("en").emptyOutputPlaceholder;
 
 export interface CriticClarification {
 	readonly text: string;
@@ -22,6 +28,13 @@ export interface BuildCriticReviewPromptInput {
 	readonly initialImages?: readonly ImageContent[] | undefined;
 	readonly includeCriticTask: boolean;
 	readonly clarifications: readonly CriticClarification[];
+	readonly criticLanguage?: SupportedLocale | undefined;
+	readonly actorLanguage?: SupportedLocale | undefined;
+}
+
+export interface BuildCriticFormulatePromptOptions {
+	readonly criticLanguage?: SupportedLocale | undefined;
+	readonly actorLanguage?: SupportedLocale | undefined;
 }
 
 function isAssistantMessage(message: AgentMessage): message is AssistantMessage {
@@ -75,13 +88,14 @@ function selectIterationEntries(
 }
 
 /**
- * Squash an Actor iteration's projected messages into a single text block.
+ * Squash an Actor iteration's projected messages into a single text block verbatim.
  * Preserves exact assistant text messages in order, and includes an in-session
  * compaction summary if earlier messages of the same iteration were compacted.
  */
 export function squashIterationEntries(
 	entries: readonly ProjectedSessionEntry[],
 	iterationStartLeafId: string | null,
+	emptyPlaceholder: string = EMPTY_OUTPUT_PLACEHOLDER,
 ): string {
 	const slice = selectIterationEntries(entries, iterationStartLeafId);
 	const blocks: string[] = [];
@@ -102,10 +116,13 @@ export function squashIterationEntries(
 		}
 	}
 
-	return blocks.length > 0 ? blocks.join("\n\n") : EMPTY_OUTPUT_PLACEHOLDER;
+	return blocks.length > 0 ? blocks.join("\n\n") : emptyPlaceholder;
 }
 
-export function squashAssistantMessages(messages: readonly AgentMessage[]): string {
+export function squashAssistantMessages(
+	messages: readonly AgentMessage[],
+	emptyPlaceholder: string = EMPTY_OUTPUT_PLACEHOLDER,
+): string {
 	const blocks: string[] = [];
 	for (const message of messages) {
 		if (message.role === "compactionSummary") {
@@ -120,7 +137,23 @@ export function squashAssistantMessages(messages: readonly AgentMessage[]): stri
 			}
 		}
 	}
-	return blocks.length > 0 ? blocks.join("\n\n") : EMPTY_OUTPUT_PLACEHOLDER;
+	return blocks.length > 0 ? blocks.join("\n\n") : emptyPlaceholder;
+}
+
+/**
+ * Attach Actor's initial language preference once alongside its first task prompt,
+ * preserving the original user/task text verbatim.
+ */
+export function applyActorInitialLanguage(
+	text: string,
+	actorLanguage: SupportedLocale | undefined,
+): string {
+	const instruction = buildActorLanguageInstruction(actorLanguage);
+	if (instruction === undefined) {
+		return text;
+	}
+	const trimmedEnd = text.trimEnd();
+	return trimmedEnd.length > 0 ? `${trimmedEnd}\n\n${instruction}` : instruction;
 }
 
 export function buildCriticReviewPrompt(input: BuildCriticReviewPromptInput): CriticPromptPayload {
@@ -152,7 +185,15 @@ export function buildCriticReviewPrompt(input: BuildCriticReviewPromptInput): Cr
 	sections.push(`${input.prompts.outputHeader}\n${input.squashedOutput}`);
 
 	if (input.includeCriticTask) {
-		sections.push(input.prompts.criticTask);
+		const langInstruction = buildCriticLanguageInstruction(
+			input.criticLanguage,
+			input.actorLanguage,
+		);
+		const instructionBlock =
+			langInstruction !== undefined
+				? `${input.prompts.criticTask}\n${langInstruction}`
+				: input.prompts.criticTask;
+		sections.push(instructionBlock);
 	}
 
 	return {
@@ -166,10 +207,21 @@ export function buildCriticFormulatePrompt(
 	userQuery: string,
 	images: readonly ImageContent[] | undefined,
 	includeFormulateInstruction: boolean,
+	options?: BuildCriticFormulatePromptOptions | undefined,
 ): CriticPromptPayload {
-	const instruction = includeFormulateInstruction
-		? prompts.formulateTask
-		: `Formulate the task for the other coding agent from this query, or call ${FINISH_TASK_TOOL_NAME} if nothing needs to be done.`;
+	let instruction: string;
+	if (includeFormulateInstruction) {
+		const langInstruction = buildCriticLanguageInstruction(
+			options?.criticLanguage,
+			options?.actorLanguage,
+		);
+		instruction =
+			langInstruction !== undefined
+				? `${prompts.formulateTask}\n${langInstruction}`
+				: prompts.formulateTask;
+	} else {
+		instruction = getLocaleMessages(options?.criticLanguage).formulateFollowup;
+	}
 
 	return {
 		text: `${prompts.userQueryHeader}\n${userQuery.trim()}\n\n${instruction}`,

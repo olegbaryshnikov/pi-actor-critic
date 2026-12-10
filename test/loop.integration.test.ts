@@ -577,6 +577,8 @@ describe("pi-actor-critic end-to-end integration", () => {
 		expect(helpOutput).toContain("--mid-task-target");
 		expect(helpOutput).toContain("--formulate-task");
 		expect(helpOutput).toContain("--max-iterations");
+		expect(helpOutput).toContain("--actor-language");
+		expect(helpOutput).toContain("--critic-language");
 		expect(helpOutput).toContain("--critic-model");
 		expect(helpOutput).toContain("--critic-thinking");
 	});
@@ -698,5 +700,203 @@ export default function (pi: ExtensionAPI): void {
 
 		expect(stdout).toContain("Updated hello.txt to hello world.");
 		expect(readFileSync(join(workDir, "hello.txt"), "utf-8")).toBe("hello world");
+	});
+
+	it("supports a mixed-language loop (Actor in English, Critic in Russian) without altering user/Actor content or re-injecting task/language on later iterations", async () => {
+		const harness = await createHarness({
+			config: {
+				actorLanguage: "en-US",
+				criticLanguage: "ru-RU",
+				followupFraming: "critique",
+			},
+		});
+
+		const actorUserTurns: string[][] = [];
+		const criticUserTurns: string[][] = [];
+
+		const verbatimTask = "Implement `slugify(input)` in `src/slug.mjs` preserving ASCII hyphens.";
+		const iter1CodeSummary =
+			"Created `src/slug.mjs` with `export const slugify = (s) => s.toLowerCase();`";
+		const iter2CodeSummary =
+			"Updated `src/slug.mjs` to collapse whitespace into `-` and trim edges.";
+
+		let sentClarification = false;
+		harness.session.subscribe((event) => {
+			if (event.type === "tool_execution_start" && !sentClarification) {
+				sentClarification = true;
+				void harness.session.steer("Collapse consecutive spaces into a single `-`.", undefined, {
+					source: "interactive",
+				});
+			}
+		});
+
+		harness.actorFaux.setResponses([
+			// Actor Iteration 1, Turn 1
+			(ctx) => {
+				actorUserTurns.push(getUserMessages(ctx));
+				return fauxAssistantMessage([
+					fauxToolCall("write", {
+						path: "slug.mjs",
+						content: "export const slugify = (s) => s.toLowerCase();\n",
+					}),
+				]);
+			},
+			// Actor Iteration 1, Turn 2
+			() => fauxAssistantMessage(iter1CodeSummary),
+			// Actor Iteration 2
+			(ctx) => {
+				actorUserTurns.push(getUserMessages(ctx));
+				return fauxAssistantMessage([
+					fauxToolCall("write", {
+						path: "slug.mjs",
+						content:
+							"export const slugify = (s) => s.trim().toLowerCase().replace(/\\s+/g, '-');\n",
+					}),
+				]);
+			},
+			() => fauxAssistantMessage(iter2CodeSummary),
+		]);
+
+		harness.criticFaux.setResponses([
+			// Critic Iteration 1: receives Russian headings + Russian mixed-language instruction, writes English follow-up for Actor
+			(ctx) => {
+				criticUserTurns.push(getUserMessages(ctx));
+				return fauxAssistantMessage(
+					"Replace whitespace runs with a single `-` and trim leading/trailing spaces in `slug.mjs`.",
+				);
+			},
+			// Critic Iteration 2: receives ONLY `# Его вывод` + verbatim iter 2 output, then finishes
+			(ctx) => {
+				criticUserTurns.push(getUserMessages(ctx));
+				return fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, {})]);
+			},
+		]);
+
+		await harness.session.prompt(verbatimTask);
+
+		// 1. Actor's initial prompt had verbatim task + one-time English preference
+		expect(actorUserTurns[0]).toEqual([`${verbatimTask}\n\nRespond in English.`]);
+
+		// 2. Critic's first dialog was in Russian, preserved original task (WITHOUT Actor's "Respond in English." suffix!)
+		//    and preserved squashed Actor output & user clarification verbatim
+		const criticFirstMsg = criticUserTurns[0]?.[0] ?? "";
+		expect(criticFirstMsg).toContain(`# Задача другого агента\n${verbatimTask}`);
+		expect(criticFirstMsg).not.toContain("Respond in English.");
+		expect(criticFirstMsg).toContain(
+			"# Уточнение пользователя\nCollapse consecutive spaces into a single `-`.",
+		);
+		expect(criticFirstMsg).toContain(`# Его вывод\n${iter1CodeSummary}`);
+		expect(criticFirstMsg).toContain("finish_task");
+		expect(criticFirstMsg).toContain(
+			"Используй русский язык как рабочий, но задачи и следующие сообщения для другого агента пиши на языке: English.",
+		);
+
+		// 3. Actor Iteration 2 received Critic follow-up framed with Actor's English `# Agent critique` header (NOT Russian!)
+		expect(actorUserTurns[1]?.[1]).toBe(
+			"# Agent critique\nReplace whitespace runs with a single `-` and trim leading/trailing spaces in `slug.mjs`.",
+		);
+
+		// 4. Critic Iteration 2 received ONLY `# Его вывод` + verbatim iter 2 output — no repeated task or language reminder!
+		const criticSecondMsg = criticUserTurns[1]?.[1] ?? "";
+		expect(criticSecondMsg).toBe(`# Его вывод\n${iter2CodeSummary}`);
+		expect(criticSecondMsg).not.toContain(verbatimTask);
+		expect(criticSecondMsg).not.toContain("English");
+
+		// 5. Runtime /actor-critic language commands update recipient headers dynamically without re-injecting task/language setup
+		await harness.session.prompt("/actor-critic actor-lang es-MX");
+		await harness.session.prompt("/actor-critic critic-lang de-DE");
+		harness.actorFaux.setResponses([
+			() => fauxAssistantMessage("Iter 1 after runtime lang switch."),
+			(ctx) => {
+				actorUserTurns.push(getUserMessages(ctx));
+				return fauxAssistantMessage("Iter 2 after runtime lang switch.");
+			},
+		]);
+		harness.criticFaux.setResponses([
+			(ctx) => {
+				criticUserTurns.push(getUserMessages(ctx));
+				return fauxAssistantMessage("Validate empty string input.");
+			},
+			() => fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, {})]),
+		]);
+		await harness.session.prompt("Handle empty string.");
+
+		// Critic (recipient: German) gets German clarification & output headers without repeating setup
+		const germanCriticMsg = criticUserTurns[2]?.[2] ?? "";
+		expect(germanCriticMsg).toContain("# Klarstellung des Benutzers\nHandle empty string.");
+		expect(germanCriticMsg).toContain("# Seine Ausgabe\nIter 1 after runtime lang switch.");
+		// Actor (recipient: Spanish) gets Spanish critique header (# Crítica del agente)
+		expect(actorUserTurns[2]?.[3]).toBe("# Crítica del agente\nValidate empty string input.");
+	});
+
+	it("supports mixed-language Critic task formulation (formulateTaskWithCritic: true) across initial and follow-up tasks", async () => {
+		const harness = await createHarness({
+			config: {
+				actorLanguage: "en",
+				criticLanguage: "ru",
+				formulateTaskWithCritic: true,
+			},
+		});
+
+		const actorUserTurns: string[][] = [];
+		const criticUserTurns: string[][] = [];
+
+		harness.criticFaux.setResponses([
+			// Task 1, Critic Formulate (first dialog)
+			(ctx) => {
+				criticUserTurns.push(getUserMessages(ctx));
+				return fauxAssistantMessage("Create version.mjs exporting VERSION = '1.0.0'.");
+			},
+			// Task 1, Critic Review
+			(ctx) => {
+				criticUserTurns.push(getUserMessages(ctx));
+				return fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, {})]);
+			},
+			// Task 2 (subsequent idle prompt in same continuous session), Critic Formulate
+			(ctx) => {
+				criticUserTurns.push(getUserMessages(ctx));
+				return fauxAssistantMessage("Also export BUILD = 2 from version.mjs.");
+			},
+			// Task 2, Critic Review
+			(ctx) => {
+				criticUserTurns.push(getUserMessages(ctx));
+				return fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, {})]);
+			},
+		]);
+
+		harness.actorFaux.setResponses([
+			(ctx) => {
+				actorUserTurns.push(getUserMessages(ctx));
+				return fauxAssistantMessage("Exported VERSION = '1.0.0'.");
+			},
+			(ctx) => {
+				actorUserTurns.push(getUserMessages(ctx));
+				return fauxAssistantMessage("Exported BUILD = 2.");
+			},
+		]);
+
+		await harness.session.prompt("добавь модуль версии");
+		await harness.session.prompt("теперь добавь номер сборки");
+
+		// Critic Dialog 1 got Russian query header + Russian formulateTask + mixed-language instruction for English Actor
+		expect(criticUserTurns[0]?.[0]).toContain("# Запрос пользователя\nдобавь модуль версии");
+		expect(criticUserTurns[0]?.[0]).toContain(
+			"Используй русский язык как рабочий, но задачи и следующие сообщения для другого агента пиши на языке: English.",
+		);
+
+		// Actor Dialog 1 got Critic's formulated task + one-time "Respond in English."
+		expect(actorUserTurns[0]).toEqual([
+			"Create version.mjs exporting VERSION = '1.0.0'.\n\nRespond in English.",
+		]);
+
+		// Critic Dialog 2 (review of Task 1) got ONLY `# Его вывод` + verbatim output
+		expect(criticUserTurns[1]?.[1]).toBe("# Его вывод\nExported VERSION = '1.0.0'.");
+
+		// Critic Dialog 3 (formulating Task 2) got concise Russian follow-up formulation prompt WITHOUT repeating initial setup or language reminder
+		expect(criticUserTurns[2]?.[2]).toContain("# Запрос пользователя\nтеперь добавь номер сборки");
+		expect(criticUserTurns[2]?.[2]).not.toContain("English");
+
+		// Actor Dialog 2 got Critic's second formulated task WITHOUT repeating "Respond in English."
+		expect(actorUserTurns[1]?.[1]).toBe("Also export BUILD = 2 from version.mjs.");
 	});
 });
