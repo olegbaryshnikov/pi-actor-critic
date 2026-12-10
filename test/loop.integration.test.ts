@@ -1,0 +1,680 @@
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import {
+	type FauxProviderHandle,
+	type Message,
+	type TranscriptContext,
+	fauxAssistantMessage,
+	fauxProvider,
+	fauxText,
+	fauxToolCall,
+} from "@earendil-works/pi-ai";
+import {
+	type AgentSession,
+	DefaultResourceLoader,
+	ModelRuntime,
+	SessionManager,
+	SettingsManager,
+	createAgentSession,
+} from "@earendil-works/pi-coding-agent";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+	CRITIQUE_MESSAGE_TYPE,
+	FINISH_TASK_TOOL_NAME,
+	type PartialActorCriticConfig,
+	STATE_ENTRY_TYPE,
+	createActorCriticExtension,
+} from "../src/index.ts";
+
+function getMessageText(message: Message): string {
+	if (typeof message.content === "string") {
+		return message.content;
+	}
+	return message.content
+		.filter((part): part is { type: "text"; text: string } => part.type === "text")
+		.map((part) => part.text)
+		.join("\n");
+}
+
+function getUserMessages(context: TranscriptContext): string[] {
+	return context.messages.filter((msg) => msg.role === "user").map(getMessageText);
+}
+
+interface HarnessOptions {
+	readonly config?: PartialActorCriticConfig | undefined;
+	readonly persistentSession?: boolean | undefined;
+	readonly existingSessionFile?: string | undefined;
+	readonly cwd?: string | undefined;
+	readonly agentDir?: string | undefined;
+	readonly useSameModelForCritic?: boolean | undefined;
+}
+
+interface TestHarness {
+	readonly cwd: string;
+	readonly agentDir: string;
+	readonly sessionDir: string;
+	readonly actorFaux: FauxProviderHandle;
+	readonly criticFaux: FauxProviderHandle;
+	readonly modelRuntime: ModelRuntime;
+	readonly session: AgentSession;
+	dispose(): void;
+}
+
+describe("pi-actor-critic end-to-end integration", () => {
+	const tempDirs: string[] = [];
+	const activeSessions: AgentSession[] = [];
+
+	function makeTempDir(prefix: string): string {
+		const dir = mkdtempSync(join(tmpdir(), prefix));
+		tempDirs.push(dir);
+		return dir;
+	}
+
+	async function createHarness(options?: HarnessOptions): Promise<TestHarness> {
+		const cwd = options?.cwd ?? makeTempDir("pi-ac-work-");
+		const agentDir = options?.agentDir ?? makeTempDir("pi-ac-agent-");
+		const sessionDir = makeTempDir("pi-ac-sessions-");
+
+		const modelRuntime = await ModelRuntime.create({
+			authPath: join(agentDir, "auth.json"),
+			modelsPath: join(agentDir, "models.json"),
+			refreshOnCreate: false,
+		});
+
+		const actorFaux = fauxProvider({
+			provider: "faux-actor",
+			models: [{ id: "actor-v1", name: "Actor Faux" }],
+		});
+		const criticFaux = fauxProvider({
+			provider: "faux-critic",
+			models: [{ id: "critic-v1", name: "Critic Faux" }],
+		});
+
+		modelRuntime.registerNativeProvider(actorFaux.provider);
+		modelRuntime.registerNativeProvider(criticFaux.provider);
+
+		const settingsManager = SettingsManager.inMemory({
+			compaction: { enabled: false },
+			retry: { enabled: false },
+			cacheWarming: "off",
+		});
+
+		const effectiveProgrammaticConfig: PartialActorCriticConfig = {
+			...(options?.useSameModelForCritic ? {} : { criticModel: "faux-critic/critic-v1" }),
+			...options?.config,
+		};
+
+		const resourceLoader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager,
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+			packageCommandOutput: "capture",
+			extensionFactories: [
+				{
+					name: "actor-critic",
+					factory: createActorCriticExtension({
+						config: effectiveProgrammaticConfig,
+						agentDir,
+						modelRuntime,
+					}),
+				},
+			],
+		});
+		await resourceLoader.reload();
+
+		const sessionManager =
+			options?.existingSessionFile !== undefined
+				? SessionManager.open(options.existingSessionFile)
+				: options?.persistentSession
+					? SessionManager.create(cwd, sessionDir)
+					: SessionManager.inMemory(cwd);
+
+		const actorModel = actorFaux.getModel("actor-v1");
+		if (actorModel === undefined) {
+			throw new Error("Expected actor model to exist");
+		}
+
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir,
+			model: actorModel,
+			thinkingLevel: "off",
+			modelRuntime,
+			resourceLoader,
+			sessionManager,
+			settingsManager,
+		});
+
+		await session.bindExtensions({ mode: "print" });
+		activeSessions.push(session);
+
+		return {
+			cwd,
+			agentDir,
+			sessionDir,
+			actorFaux,
+			criticFaux,
+			modelRuntime,
+			session,
+			dispose: () => {
+				session.dispose();
+			},
+		};
+	}
+
+	afterEach(() => {
+		for (const session of activeSessions.splice(0)) {
+			session.dispose();
+		}
+		for (const dir of tempDirs.splice(0)) {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("runs multi-iteration Actor-Critic loop in shared cwd, squashing Actor messages and sending task ONLY in first dialog", async () => {
+		const harness = await createHarness();
+		const actorPromptsSeen: string[][] = [];
+		const criticPromptsSeen: string[][] = [];
+
+		const task = "Create calc.mjs exporting add(a, b) that returns their sum.";
+
+		harness.actorFaux.setResponses([
+			// Actor Iteration 1, Turn 1: writes buggy implementation (a - b)
+			(ctx) => {
+				actorPromptsSeen.push(getUserMessages(ctx));
+				return fauxAssistantMessage([
+					fauxText("Writing initial calc.mjs module."),
+					fauxToolCall("write", {
+						path: "calc.mjs",
+						content: "export function add(a, b) { return a - b; }\n",
+					}),
+				]);
+			},
+			// Actor Iteration 1, Turn 2: concludes iteration 1 with second assistant message
+			() => fauxAssistantMessage("Created calc.mjs with add(a, b)."),
+
+			// Actor Iteration 2, Turn 1: fixes bug after Critic's transparent user follow-up
+			(ctx) => {
+				actorPromptsSeen.push(getUserMessages(ctx));
+				return fauxAssistantMessage([
+					fauxText("Fixing subtraction bug in calc.mjs."),
+					fauxToolCall("write", {
+						path: "calc.mjs",
+						content: "export function add(a, b) { return a + b; }\n",
+					}),
+				]);
+			},
+			// Actor Iteration 2, Turn 2: finishes fix
+			() => fauxAssistantMessage("Updated add(a, b) to return a + b."),
+		]);
+
+		harness.criticFaux.setResponses([
+			// Critic Iteration 1, Turn 1: inspects calc.mjs in the same working dir using `read`
+			(ctx) => {
+				criticPromptsSeen.push(getUserMessages(ctx));
+				return fauxAssistantMessage([
+					fauxText("Let me inspect calc.mjs."),
+					fauxToolCall("read", { path: "calc.mjs" }),
+				]);
+			},
+			// Critic Iteration 1, Turn 2: sees `a - b` and issues follow-up prompt to Actor
+			() =>
+				fauxAssistantMessage(
+					"calc.mjs returns `a - b` instead of `a + b`. Fix add(a, b) to return the sum.",
+				),
+
+			// Critic Iteration 2, Turn 1: reads updated calc.mjs
+			(ctx) => {
+				criticPromptsSeen.push(getUserMessages(ctx));
+				return fauxAssistantMessage([fauxToolCall("read", { path: "calc.mjs" })]);
+			},
+			// Critic Iteration 2, Turn 2: verifies fix and calls finish_task (terminating tool)
+			(ctx) => {
+				const lastToolMsg = ctx.messages[ctx.messages.length - 1];
+				expect(lastToolMsg?.role).toBe("toolResult");
+				expect(lastToolMsg ? getMessageText(lastToolMsg) : "").toContain("return a + b;");
+				return fauxAssistantMessage([
+					fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Verified calc.mjs returns a + b" }),
+				]);
+			},
+		]);
+
+		await harness.session.prompt(task);
+
+		// Verify final repo file state
+		expect(readFileSync(join(harness.cwd, "calc.mjs"), "utf-8")).toContain("return a + b;");
+
+		// Verify Critic's 1st dialog had task + squashed Actor iteration 1 messages + critic instruction
+		expect(criticPromptsSeen.length).toBe(2);
+		const criticFirstUserMsg = criticPromptsSeen[0]?.[0] ?? "";
+		expect(criticFirstUserMsg).toContain(`# Task other agent is doing\n${task}`);
+		expect(criticFirstUserMsg).toContain(
+			"# Its output\nWriting initial calc.mjs module.\n\nCreated calc.mjs with add(a, b).",
+		);
+		expect(criticFirstUserMsg).toContain("You are in the same working dir.");
+
+		// Verify Critic's 2nd dialog is continuous AND does NOT re-inject task or critic instruction!
+		expect(criticPromptsSeen[1]?.length).toBe(2);
+		const criticSecondUserMsg = criticPromptsSeen[1]?.[1] ?? "";
+		expect(criticSecondUserMsg).toBe(
+			"# Its output\nFixing subtraction bug in calc.mjs.\n\nUpdated add(a, b) to return a + b.",
+		);
+		expect(criticSecondUserMsg).not.toContain(task);
+		expect(criticSecondUserMsg).not.toContain("# Task other agent is doing");
+
+		// Verify Actor received transparent user message in Iteration 2 (no critique wrapper)
+		expect(actorPromptsSeen[1]).toEqual([
+			task,
+			"calc.mjs returns `a - b` instead of `a + b`. Fix add(a, b) to return the sum.",
+		]);
+
+		// Verify Critic usage was recorded in Actor session entries without storing task text anywhere
+		const entries = harness.session.sessionManager.getEntries();
+		const usageEntries = entries.filter((e) => e.type === "usage" && e.kind === "critic");
+		expect(usageEntries.length).toBeGreaterThan(0);
+
+		const stateEntries = entries.filter(
+			(e) => e.type === "custom" && e.customType === STATE_ENTRY_TYPE,
+		);
+		expect(stateEntries.length).toBeGreaterThan(0);
+		for (const stateEntry of stateEntries) {
+			expect(JSON.stringify(stateEntry)).not.toContain(task);
+		}
+	});
+
+	it("frames Critic follow-ups explicitly as agent critique when followupFraming is 'critique'", async () => {
+		const harness = await createHarness({
+			config: { followupFraming: "critique" },
+		});
+
+		const actorPromptsSeen: string[][] = [];
+
+		harness.actorFaux.setResponses([
+			() => fauxAssistantMessage("Drafted implementation."),
+			(ctx) => {
+				actorPromptsSeen.push(getUserMessages(ctx));
+				return fauxAssistantMessage("Added missing input validation.");
+			},
+		]);
+
+		harness.criticFaux.setResponses([
+			() => fauxAssistantMessage("Validate that input is a finite number."),
+			() => fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, {})]),
+		]);
+
+		await harness.session.prompt("Implement validatePort(port).");
+
+		expect(actorPromptsSeen[0]?.[1]).toBe(
+			"# Agent critique\nValidate that input is a finite number.",
+		);
+
+		const customCritiques = harness.session.messages.filter(
+			(m) => m.role === "custom" && m.customType === CRITIQUE_MESSAGE_TYPE,
+		);
+		expect(customCritiques.length).toBe(1);
+	});
+
+	it("routes mid-task user clarifications exclusively to Critic alongside subsequent squashed output", async () => {
+		const harness = await createHarness();
+		const actorUserTurns: string[][] = [];
+		const criticUserTurns: string[][] = [];
+
+		let midTaskClarificationSent = false;
+
+		// When Actor executes its tool call during Iteration 1, simulate user submitting mid-task clarification!
+		harness.session.subscribe((event) => {
+			if (event.type === "tool_execution_start" && !midTaskClarificationSent) {
+				midTaskClarificationSent = true;
+				void harness.session.steer("Also export subtract(a, b).", undefined, {
+					source: "interactive",
+				});
+			}
+		});
+
+		harness.actorFaux.setResponses([
+			// Iteration 1: runs a tool call (during which user sends mid-task clarification)
+			(ctx) => {
+				actorUserTurns.push(getUserMessages(ctx));
+				return fauxAssistantMessage([
+					fauxText("Creating math.mjs with add."),
+					fauxToolCall("write", {
+						path: "math.mjs",
+						content: "export const add = (a, b) => a + b;\n",
+					}),
+				]);
+			},
+			(ctx) => {
+				// Must NOT have received the user's mid-task steer directly!
+				actorUserTurns.push(getUserMessages(ctx));
+				return fauxAssistantMessage("Finished math.mjs with add.");
+			},
+			// Iteration 2: receives Critic's follow-up incorporating user's clarification
+			(ctx) => {
+				actorUserTurns.push(getUserMessages(ctx));
+				return fauxAssistantMessage([
+					fauxToolCall("write", {
+						path: "math.mjs",
+						content:
+							"export const add = (a, b) => a + b;\nexport const subtract = (a, b) => a - b;\n",
+					}),
+				]);
+			},
+			() => fauxAssistantMessage("Added subtract(a, b) to math.mjs."),
+		]);
+
+		harness.criticFaux.setResponses([
+			(ctx) => {
+				criticUserTurns.push(getUserMessages(ctx));
+				return fauxAssistantMessage("Please also export subtract(a, b) = a - b from math.mjs.");
+			},
+			(ctx) => {
+				criticUserTurns.push(getUserMessages(ctx));
+				return fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, {})]);
+			},
+		]);
+
+		await harness.session.prompt("Create math.mjs exporting add(a, b).");
+
+		// Actor turn 2 within Iteration 1 NEVER saw "Also export subtract(a, b)."
+		expect(actorUserTurns[1]).toEqual(["Create math.mjs exporting add(a, b)."]);
+		// Actor Iteration 2 ONLY saw Critic's follow-up
+		expect(actorUserTurns[2]).toEqual([
+			"Create math.mjs exporting add(a, b).",
+			"Please also export subtract(a, b) = a - b from math.mjs.",
+		]);
+
+		// Critic Turn 1 received BOTH the initial task, the mid-task user clarification, and Actor's squashed output!
+		expect(criticUserTurns[0]?.[0]).toContain("# User clarification\nAlso export subtract(a, b).");
+		expect(readFileSync(join(harness.cwd, "math.mjs"), "utf-8")).toContain("subtract");
+	});
+
+	it("supports optional Critic task formulation from initial user query without re-injecting task later", async () => {
+		const cwd = makeTempDir("pi-ac-formulate-");
+		writeFileSync(join(cwd, "package.json"), JSON.stringify({ name: "demo-pkg", type: "module" }));
+
+		const harness = await createHarness({
+			cwd,
+			config: { formulateTaskWithCritic: true },
+		});
+
+		const actorUserTurns: string[][] = [];
+		const criticUserTurns: string[][] = [];
+
+		harness.criticFaux.setResponses([
+			// Critic Dialog 1: inspects package.json and formulates concrete task for Actor
+			(ctx) => {
+				criticUserTurns.push(getUserMessages(ctx));
+				return fauxAssistantMessage([fauxToolCall("read", { path: "package.json" })]);
+			},
+			() => fauxAssistantMessage("Create index.js in ESM format exporting pkgName = 'demo-pkg'."),
+
+			// Critic Dialog 2: reviews Actor's squashed output (no repeated task!) and concludes
+			(ctx) => {
+				criticUserTurns.push(getUserMessages(ctx));
+				return fauxAssistantMessage([fauxToolCall("read", { path: "index.js" })]);
+			},
+			() => fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, {})]),
+		]);
+
+		harness.actorFaux.setResponses([
+			(ctx) => {
+				actorUserTurns.push(getUserMessages(ctx));
+				return fauxAssistantMessage([
+					fauxToolCall("write", {
+						path: "index.js",
+						content: "export const pkgName = 'demo-pkg';\n",
+					}),
+				]);
+			},
+			() => fauxAssistantMessage("Created index.js exporting pkgName."),
+		]);
+
+		await harness.session.prompt("expose package name from index");
+
+		// Actor's first user message was Critic's formulated task, NOT the raw query!
+		expect(actorUserTurns[0]).toEqual([
+			"Create index.js in ESM format exporting pkgName = 'demo-pkg'.",
+		]);
+
+		// Critic Dialog 1 got `# User query`, Critic Dialog 2 got ONLY `# Its output`!
+		expect(criticUserTurns[0]?.[0]).toContain("# User query\nexpose package name from index");
+		expect(criticUserTurns[1]?.[1]).toBe("# Its output\nCreated index.js exporting pkgName.");
+		expect(readFileSync(join(cwd, "index.js"), "utf-8")).toContain("demo-pkg");
+	});
+
+	it("persists and resumes both Actor and Critic continuous sessions across session reopen", async () => {
+		const harness1 = await createHarness({ persistentSession: true });
+
+		harness1.actorFaux.setResponses([() => fauxAssistantMessage("Implemented part 1.")]);
+		harness1.criticFaux.setResponses([
+			() => fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, {})]),
+		]);
+
+		await harness1.session.prompt("Do part 1");
+
+		const actorSessionFile = harness1.session.sessionFile;
+		expect(actorSessionFile).toBeDefined();
+		expect(actorSessionFile ? existsSync(actorSessionFile) : false).toBe(true);
+
+		const stateEntry = harness1.session.sessionManager
+			.getEntries()
+			.find((e) => e.type === "custom" && e.customType === STATE_ENTRY_TYPE);
+		expect(stateEntry?.type).toBe("custom");
+		const savedCriticFile =
+			stateEntry?.type === "custom"
+				? (stateEntry.data as { criticSessionFile?: string }).criticSessionFile
+				: undefined;
+		expect(savedCriticFile).toBeDefined();
+		expect(savedCriticFile ? existsSync(savedCriticFile) : false).toBe(true);
+
+		const sharedCwd = harness1.cwd;
+		const sharedAgentDir = harness1.agentDir;
+		harness1.dispose();
+
+		// Reopen persisted Actor session and verify Critic resumes its continuous history from part 1!
+		const harness2 = await createHarness({
+			cwd: sharedCwd,
+			agentDir: sharedAgentDir,
+			existingSessionFile: actorSessionFile,
+		});
+
+		const criticTurnsAfterResume: string[][] = [];
+		harness2.actorFaux.setResponses([() => fauxAssistantMessage("Implemented part 2.")]);
+		harness2.criticFaux.setResponses([
+			(ctx) => {
+				criticTurnsAfterResume.push(getUserMessages(ctx));
+				return fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, {})]);
+			},
+		]);
+
+		await harness2.session.prompt("Now do part 2");
+
+		// Critic's resumed session contains BOTH part 1's user turn AND part 2's user turn!
+		expect(criticTurnsAfterResume[0]?.length).toBe(2);
+		expect(criticTurnsAfterResume[0]?.[0]).toContain("Do part 1");
+		expect(criticTurnsAfterResume[0]?.[1]).toContain("# User clarification\nNow do part 2");
+		expect(criticTurnsAfterResume[0]?.[1]).toContain("# Its output\nImplemented part 2.");
+		expect(criticTurnsAfterResume[0]?.[1]).not.toContain("Do part 1");
+	});
+
+	it("respects maxIterations cap and supports runtime slash commands", async () => {
+		const harness = await createHarness({
+			config: { maxIterations: 1 },
+			useSameModelForCritic: true,
+		});
+
+		let actorCalls = 0;
+		// Both Actor and Critic share faux-actor/actor-v1 when criticModel is omitted
+		harness.actorFaux.setResponses([
+			// Actor Iteration 1
+			() => {
+				actorCalls += 1;
+				return fauxAssistantMessage("Attempt 1.");
+			},
+			// Critic Review 1 -> follow-up
+			() => fauxAssistantMessage("Still missing edge case."),
+			// Actor Iteration 2
+			() => {
+				actorCalls += 1;
+				return fauxAssistantMessage("Attempt 2.");
+			},
+			// Critic Review 2 -> asks for another follow-up, but maxIterations=1 stops the loop!
+			() => fauxAssistantMessage("One more tweak."),
+		]);
+
+		await harness.session.prompt("/actor-critic framing critique");
+		await harness.session.prompt("Solve task");
+
+		expect(actorCalls).toBe(2);
+		const critiques = harness.session.messages.filter(
+			(m) => m.role === "custom" && m.customType === CRITIQUE_MESSAGE_TYPE,
+		);
+		expect(critiques.length).toBe(1);
+	});
+
+	it("loads cleanly in the installed pi CLI binary via jiti with all extension flags registered", () => {
+		const extensionPath = resolve(import.meta.dirname, "../src/index.ts");
+		const piBin = "/home/user/.local/node22/bin/pi";
+		const nodeBinDir = "/home/user/.local/node22/bin";
+
+		const helpOutput = execFileSync(piBin, ["--no-extensions", "-e", extensionPath, "--help"], {
+			encoding: "utf-8",
+			env: {
+				...process.env,
+				PATH: `${nodeBinDir}:${process.env["PATH"] ?? ""}`,
+				PI_OFFLINE: "1",
+			},
+		});
+
+		expect(helpOutput).toContain("--actor-critic");
+		expect(helpOutput).toContain("--no-actor-critic");
+		expect(helpOutput).toContain("--followup-framing");
+		expect(helpOutput).toContain("--mid-task-target");
+		expect(helpOutput).toContain("--formulate-task");
+		expect(helpOutput).toContain("--max-iterations");
+		expect(helpOutput).toContain("--critic-model");
+		expect(helpOutput).toContain("--critic-thinking");
+	});
+
+	it("steers Critic directly when a mid-task user clarification arrives while Critic is actively reviewing", async () => {
+		const harness = await createHarness();
+		const criticUserTurns: string[][] = [];
+		let clarificationSentDuringCritic = false;
+
+		harness.actorFaux.setResponses([
+			() => fauxAssistantMessage("Initial draft complete."),
+			() => fauxAssistantMessage("Updated with uppercase support."),
+		]);
+
+		harness.criticFaux.setResponses([
+			// Critic Turn 1, Step 1: calls ls; while Critic runs, user submits clarification to Actor session!
+			() => {
+				if (!clarificationSentDuringCritic) {
+					clarificationSentDuringCritic = true;
+					void harness.session.steer("Make output uppercase.", undefined, {
+						source: "interactive",
+					});
+				}
+				return fauxAssistantMessage([fauxToolCall("ls", { path: "." })]);
+			},
+			// Critic Turn 1, Step 2: receives steered clarification in the same Critic run!
+			(ctx) => {
+				criticUserTurns.push(getUserMessages(ctx));
+				return fauxAssistantMessage("Ensure output is converted to uppercase.");
+			},
+			// Critic Turn 2: concludes task
+			() => fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, {})]),
+		]);
+
+		await harness.session.prompt("Build formatter.");
+
+		expect(
+			criticUserTurns[0]?.some((m) => m.includes("# User clarification\nMake output uppercase.")),
+		).toBe(true);
+	});
+
+	it("executes a full multi-iteration Actor-Critic loop through the real pi CLI in print mode (-p)", () => {
+		const extensionPath = resolve(import.meta.dirname, "../src/index.ts");
+		const piBin = "/home/user/.local/node22/bin/pi";
+		const nodeBinDir = "/home/user/.local/node22/bin";
+		const workDir = makeTempDir("pi-ac-cli-e2e-");
+		const agentDir = makeTempDir("pi-ac-cli-agent-");
+		const mockProviderExt = join(agentDir, "mock-provider.ts");
+
+		writeFileSync(
+			mockProviderExt,
+			`
+import { fauxProvider, fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+export default function (pi: ExtensionAPI): void {
+	const faux = fauxProvider({
+		provider: "cli-mock",
+		models: [{ id: "m1", name: "CLI Mock" }],
+	});
+	faux.setResponses([
+		// 1. Actor iteration 1: writes wrong content
+		fauxAssistantMessage([
+			fauxText("Writing draft hello.txt"),
+			fauxToolCall("write", { path: "hello.txt", content: "wrong" }),
+		]),
+		fauxAssistantMessage("Wrote draft hello.txt."),
+		// 2. Critic review 1: reads hello.txt and issues follow-up
+		fauxAssistantMessage([fauxToolCall("read", { path: "hello.txt" })]),
+		fauxAssistantMessage("hello.txt contains 'wrong'; change it to 'hello world'."),
+		// 3. Actor iteration 2: fixes hello.txt
+		fauxAssistantMessage([
+			fauxToolCall("write", { path: "hello.txt", content: "hello world" }),
+		]),
+		fauxAssistantMessage("Updated hello.txt to hello world."),
+		// 4. Critic review 2: reads hello.txt and calls finish_task
+		fauxAssistantMessage([fauxToolCall("read", { path: "hello.txt" })]),
+		fauxAssistantMessage([fauxToolCall("finish_task", {})]),
+	]);
+	pi.registerProvider(faux.provider);
+}
+`,
+		);
+
+		const stdout = execFileSync(
+			piBin,
+			[
+				"-p",
+				"--no-session",
+				"--no-extensions",
+				"--no-skills",
+				"--no-prompt-templates",
+				"--no-themes",
+				"--no-context-files",
+				"--agent-dir",
+				agentDir,
+				"-e",
+				mockProviderExt,
+				"-e",
+				extensionPath,
+				"--model",
+				"cli-mock/m1",
+				"Create hello.txt with 'hello world'",
+			],
+			{
+				cwd: workDir,
+				encoding: "utf-8",
+				env: {
+					...process.env,
+					PATH: `${nodeBinDir}:${process.env["PATH"] ?? ""}`,
+					PI_OFFLINE: "1",
+				},
+			},
+		);
+
+		expect(stdout).toContain("Updated hello.txt to hello world.");
+		expect(readFileSync(join(workDir, "hello.txt"), "utf-8")).toBe("hello world");
+	});
+});

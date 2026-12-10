@@ -1,0 +1,704 @@
+import type { ImageContent } from "@earendil-works/pi-ai";
+import type {
+	ExtensionAPI,
+	ExtensionContext,
+	ExtensionFactory,
+	ModelRuntime,
+} from "@earendil-works/pi-coding-agent";
+import { type AutocompleteItem, Box, Text } from "@earendil-works/pi-tui";
+import {
+	type ActorCriticConfig,
+	FOLLOWUP_FRAMINGS,
+	type FollowupFraming,
+	MID_TASK_TARGETS,
+	type PartialActorCriticConfig,
+	isFollowupFraming,
+	isMidTaskInputTarget,
+	loadEffectiveConfig,
+	mergeConfigs,
+	parsePartialConfig,
+	readFlagConfigLayer,
+	registerExtensionFlags,
+} from "./config.ts";
+import { CriticRunner } from "./critic.ts";
+import {
+	type CriticClarification,
+	buildCriticFormulatePrompt,
+	buildCriticReviewPrompt,
+	formatCritiqueMessage,
+	squashIterationEntries,
+} from "./prompts.ts";
+
+export {
+	type ActorCriticConfig,
+	type ActorCriticPromptsConfig,
+	CONFIG_FILE_NAME,
+	DEFAULT_CONFIG,
+	DEFAULT_CRITIC_TOOLS,
+	DEFAULT_PROMPTS,
+	EXTENSION_FLAGS,
+	FINISH_TASK_TOOL_NAME,
+	FOLLOWUP_FRAMINGS,
+	type FollowupFraming,
+	isFollowupFraming,
+	isMidTaskInputTarget,
+	isThinkingLevel,
+	type LoadConfigOptions,
+	type LoadConfigResult,
+	loadEffectiveConfig,
+	MID_TASK_TARGETS,
+	type MidTaskInputTarget,
+	mergeConfigs,
+	type PartialActorCriticConfig,
+	parsePartialConfig,
+	readConfigFileIfExists,
+	THINKING_LEVELS,
+} from "./config.ts";
+export {
+	type CriticDecision,
+	CriticRunner,
+	type CriticRunnerOptions,
+	resolveCriticModel,
+} from "./critic.ts";
+export {
+	type BuildCriticReviewPromptInput,
+	buildCriticFormulatePrompt,
+	buildCriticReviewPrompt,
+	type CriticClarification,
+	type CriticPromptPayload,
+	EMPTY_OUTPUT_PLACEHOLDER,
+	extractAssistantText,
+	formatCritiqueMessage,
+	squashAssistantMessages,
+	squashIterationEntries,
+} from "./prompts.ts";
+
+export const STATE_ENTRY_TYPE = "actor-critic-state";
+export const CRITIQUE_MESSAGE_TYPE = "actor-critic-critique";
+const STATUS_KEY = "actor-critic";
+
+export interface ActorCriticExtensionOptions {
+	readonly config?: PartialActorCriticConfig | undefined;
+	readonly agentDir?: string | undefined;
+	readonly modelRuntime?: ModelRuntime | undefined;
+}
+
+interface PersistedState {
+	readonly criticSessionFile?: string | undefined;
+	readonly firstDialogCompleted: boolean;
+	readonly runtimeOverrides?: PartialActorCriticConfig | undefined;
+}
+
+interface TransientTask {
+	readonly text: string;
+	readonly images?: readonly ImageContent[] | undefined;
+}
+
+interface PendingActorFollowUp {
+	readonly text: string;
+	readonly framing: FollowupFraming;
+	readonly iteration: number;
+}
+
+interface CritiqueMessageDetails {
+	readonly iteration?: number | undefined;
+}
+
+interface RawPersistedState {
+	readonly criticSessionFile?: unknown;
+	readonly firstDialogCompleted?: unknown;
+	readonly runtimeOverrides?: unknown;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parsePersistedState(raw: unknown): PersistedState | undefined {
+	if (!isPlainObject(raw)) {
+		return undefined;
+	}
+	const record = raw as RawPersistedState;
+	const criticSessionFile =
+		typeof record.criticSessionFile === "string" && record.criticSessionFile.length > 0
+			? record.criticSessionFile
+			: undefined;
+	const firstDialogCompleted = record.firstDialogCompleted === true;
+
+	let runtimeOverrides: PartialActorCriticConfig | undefined;
+	if (record.runtimeOverrides !== undefined) {
+		try {
+			runtimeOverrides = parsePartialConfig(record.runtimeOverrides);
+		} catch {
+			runtimeOverrides = undefined;
+		}
+	}
+
+	return {
+		criticSessionFile,
+		firstDialogCompleted,
+		runtimeOverrides,
+	};
+}
+
+const SUBCOMMANDS = [
+	"status",
+	"on",
+	"off",
+	"framing user",
+	"framing critique",
+	"mid-task critic",
+	"mid-task actor",
+	"formulate on",
+	"formulate off",
+	"max ",
+] as const;
+
+export function createActorCriticExtension(
+	options?: ActorCriticExtensionOptions,
+): ExtensionFactory {
+	return function actorCriticExtensionInstance(pi: ExtensionAPI): void {
+		registerExtensionFlags(pi);
+
+		const critic = new CriticRunner({
+			modelRuntime: options?.modelRuntime,
+			agentDir: options?.agentDir,
+		});
+
+		let runtimeOverrides: PartialActorCriticConfig = {};
+		let config: ActorCriticConfig = mergeConfigs(
+			loadEffectiveConfig({
+				cwd: process.cwd(),
+				isProjectTrusted: false,
+				agentDir: options?.agentDir,
+				programmatic: options?.config,
+			}).config,
+		);
+
+		let loopActive = false;
+		let iterationCount = 0;
+		let iterationStartLeafId: string | null = null;
+		let firstDialogPending = true;
+		let sessionHydrated = false;
+		let transientInitialTask: TransientTask | undefined;
+		let pendingClarifications: CriticClarification[] = [];
+		let pendingFollowUpToActor: PendingActorFollowUp | undefined;
+		let expectingExtensionFollowUpCount = 0;
+
+		function resetLoopTransientState(): void {
+			loopActive = false;
+			iterationCount = 0;
+			iterationStartLeafId = null;
+			transientInitialTask = undefined;
+			pendingClarifications = [];
+			pendingFollowUpToActor = undefined;
+		}
+
+		function hydrateFromSession(ctx: ExtensionContext, notifyWarnings: boolean): void {
+			sessionHydrated = true;
+			resetLoopTransientState();
+			expectingExtensionFollowUpCount = 0;
+			runtimeOverrides = {};
+			firstDialogPending = true;
+
+			let latestPersisted: PersistedState | undefined;
+			for (const entry of ctx.sessionManager.getBranch()) {
+				if (entry.type === "custom" && entry.customType === STATE_ENTRY_TYPE) {
+					const parsed = parsePersistedState(entry.data);
+					if (parsed !== undefined) {
+						latestPersisted = parsed;
+					}
+				}
+			}
+
+			if (latestPersisted !== undefined) {
+				firstDialogPending = !latestPersisted.firstDialogCompleted;
+				if (latestPersisted.runtimeOverrides !== undefined) {
+					runtimeOverrides = latestPersisted.runtimeOverrides;
+				}
+				critic.restoreState({
+					criticSessionFile: latestPersisted.criticSessionFile,
+					hasStartedDialog: latestPersisted.firstDialogCompleted,
+				});
+			} else {
+				const hasPriorConversation = ctx.sessionManager
+					.getBranch()
+					.some((entry) => entry.type === "message" && entry.message.role === "user");
+				firstDialogPending = !hasPriorConversation;
+				critic.restoreState({
+					criticSessionFile: undefined,
+					hasStartedDialog: false,
+				});
+			}
+
+			refreshConfig(ctx, notifyWarnings);
+			updateStatusUi(ctx);
+		}
+
+		function persistState(): void {
+			const data: PersistedState = {
+				criticSessionFile: critic.sessionFile,
+				firstDialogCompleted: !firstDialogPending,
+				...(Object.keys(runtimeOverrides).length > 0 ? { runtimeOverrides } : {}),
+			};
+			pi.appendEntry(STATE_ENTRY_TYPE, data);
+		}
+
+		function refreshConfig(ctx: ExtensionContext, notifyWarnings: boolean): void {
+			let flagLayer: PartialActorCriticConfig | undefined;
+			try {
+				flagLayer = readFlagConfigLayer(pi);
+			} catch (error) {
+				if (notifyWarnings && ctx.hasUI) {
+					const msg = error instanceof Error ? error.message : String(error);
+					ctx.ui.notify(`actor-critic flag error: ${msg}`, "warning");
+				}
+			}
+
+			const loaded = loadEffectiveConfig({
+				cwd: ctx.cwd,
+				isProjectTrusted: ctx.isProjectTrusted(),
+				agentDir: options?.agentDir,
+				programmatic: options?.config,
+				flags: flagLayer,
+				runtime: runtimeOverrides,
+			});
+
+			config = loaded.config;
+
+			if (notifyWarnings && ctx.hasUI) {
+				for (const warning of loaded.warnings) {
+					ctx.ui.notify(warning, "warning");
+				}
+			}
+		}
+
+		function updateStatusUi(ctx: ExtensionContext, phase?: string): void {
+			if (!ctx.hasUI) {
+				return;
+			}
+			if (!config.enabled) {
+				ctx.ui.setStatus(STATUS_KEY, undefined);
+				return;
+			}
+			const queuedSuffix =
+				pendingClarifications.length > 0 ? ` (+${pendingClarifications.length} note)` : "";
+			if (phase !== undefined) {
+				ctx.ui.setStatus(STATUS_KEY, ctx.ui.theme.fg("accent", `⇄ ${phase}${queuedSuffix}`));
+				return;
+			}
+			if (loopActive) {
+				ctx.ui.setStatus(
+					STATUS_KEY,
+					ctx.ui.theme.fg("accent", `⇄ AC #${iterationCount + 1}${queuedSuffix}`),
+				);
+			} else {
+				ctx.ui.setStatus(STATUS_KEY, ctx.ui.theme.fg("muted", `⇄ AC${queuedSuffix}`));
+			}
+		}
+
+		pi.registerMessageRenderer<CritiqueMessageDetails>(
+			CRITIQUE_MESSAGE_TYPE,
+			(message, { expanded, outputPad }, theme) => {
+				const rawText =
+					typeof message.content === "string"
+						? message.content
+						: message.content
+								.filter((part) => part.type === "text")
+								.map((part) => part.text)
+								.join("\n");
+
+				const iterLabel =
+					message.details?.iteration !== undefined ? ` #${message.details.iteration}` : "";
+				const badge = theme.fg("accent", `[Critic${iterLabel}]`);
+				const body = expanded ? rawText : rawText;
+				const box = new Box(outputPad, 1, (text) => theme.bg("customMessageBg", text));
+				box.addChild(new Text(`${badge}\n${body}`, 0, 0));
+				return box;
+			},
+		);
+
+		pi.registerCommand("actor-critic", {
+			description:
+				"Inspect or configure Actor-Critic loop (status | on | off | framing <user|critique> | mid-task <critic|actor> | formulate <on|off> | max <n>)",
+			getArgumentCompletions: (prefix: string): AutocompleteItem[] | null => {
+				const matches = SUBCOMMANDS.filter((cmd) => cmd.startsWith(prefix)).map((cmd) => ({
+					value: cmd,
+					label: cmd,
+				}));
+				return matches.length > 0 ? matches : null;
+			},
+			handler: async (rawArgs, ctx) => {
+				const trimmed = rawArgs.trim();
+				if (trimmed.length === 0 || trimmed === "status") {
+					const summary = [
+						`enabled: ${String(config.enabled)}`,
+						`followupFraming: ${config.followupFraming}`,
+						`midTaskInputTarget: ${config.midTaskInputTarget}`,
+						`formulateTaskWithCritic: ${String(config.formulateTaskWithCritic)}`,
+						`maxIterations: ${String(config.maxIterations)}`,
+						`criticModel: ${config.criticModel ?? "(same as actor)"}`,
+						`criticSession: ${critic.sessionFile ?? (critic.session !== undefined ? "in-memory" : "not started")}`,
+						`loopActive: ${String(loopActive)} (iteration ${String(iterationCount)})`,
+					].join("\n");
+					ctx.ui.notify(summary, "info");
+					return;
+				}
+
+				const parts = trimmed.split(/\s+/);
+				const sub = parts[0];
+				const arg = parts[1];
+
+				if (sub === "on" || sub === "off") {
+					runtimeOverrides = { ...runtimeOverrides, enabled: sub === "on" };
+					if (sub === "off") {
+						resetLoopTransientState();
+					}
+				} else if (sub === "framing") {
+					if (!isFollowupFraming(arg)) {
+						ctx.ui.notify(
+							`Usage: /actor-critic framing <${FOLLOWUP_FRAMINGS.join("|")}>`,
+							"warning",
+						);
+						return;
+					}
+					runtimeOverrides = { ...runtimeOverrides, followupFraming: arg };
+				} else if (sub === "mid-task") {
+					if (!isMidTaskInputTarget(arg)) {
+						ctx.ui.notify(
+							`Usage: /actor-critic mid-task <${MID_TASK_TARGETS.join("|")}>`,
+							"warning",
+						);
+						return;
+					}
+					runtimeOverrides = { ...runtimeOverrides, midTaskInputTarget: arg };
+				} else if (sub === "formulate") {
+					if (arg !== "on" && arg !== "off") {
+						ctx.ui.notify("Usage: /actor-critic formulate <on|off>", "warning");
+						return;
+					}
+					runtimeOverrides = {
+						...runtimeOverrides,
+						formulateTaskWithCritic: arg === "on",
+					};
+				} else if (sub === "max") {
+					const parsed = Number(arg);
+					if (arg === undefined || !Number.isInteger(parsed) || parsed < 0) {
+						ctx.ui.notify("Usage: /actor-critic max <non-negative integer>", "warning");
+						return;
+					}
+					runtimeOverrides = { ...runtimeOverrides, maxIterations: parsed };
+				} else {
+					ctx.ui.notify(`Unknown subcommand "${sub}". Run /actor-critic status.`, "warning");
+					return;
+				}
+
+				refreshConfig(ctx, false);
+				persistState();
+				updateStatusUi(ctx);
+				ctx.ui.notify("Actor-Critic configuration updated.", "info");
+			},
+		});
+
+		pi.registerCommand("critic", {
+			description: "Queue a clarification exclusively for the Critic",
+			handler: async (rawArgs, ctx) => {
+				const text = rawArgs.trim();
+				if (text.length === 0) {
+					ctx.ui.notify("Usage: /critic <clarification>", "warning");
+					return;
+				}
+				if (critic.isRunning) {
+					const formatted = `${config.prompts.clarificationHeader}\n${text}`;
+					await critic.steer(formatted);
+				} else {
+					pendingClarifications.push({ text });
+				}
+				updateStatusUi(ctx);
+				ctx.ui.notify("Clarification queued for Critic.", "info");
+			},
+		});
+
+		pi.on("session_start", async (_event, ctx) => {
+			hydrateFromSession(ctx, true);
+		});
+
+		pi.on("session_shutdown", async () => {
+			sessionHydrated = false;
+			resetLoopTransientState();
+			expectingExtensionFollowUpCount = 0;
+			critic.dispose();
+		});
+
+		pi.on("input", async (event, ctx) => {
+			if (!sessionHydrated) {
+				hydrateFromSession(ctx, false);
+			} else {
+				refreshConfig(ctx, false);
+			}
+			if (!config.enabled) {
+				return { action: "continue" };
+			}
+
+			if (event.source === "extension" && expectingExtensionFollowUpCount > 0) {
+				expectingExtensionFollowUpCount -= 1;
+				return { action: "continue" };
+			}
+
+			if (
+				event.text.trim().length === 0 &&
+				(event.images === undefined || event.images.length === 0)
+			) {
+				return { action: "continue" };
+			}
+
+			// Mid-task user clarifications: route exclusively to Critic when configured
+			if (loopActive && event.source !== "extension") {
+				if (config.midTaskInputTarget === "critic") {
+					if (critic.isRunning) {
+						const formatted = `${config.prompts.clarificationHeader}\n${event.text.trim()}`;
+						await critic.steer(formatted, event.images);
+					} else {
+						pendingClarifications.push({
+							text: event.text,
+							images: event.images,
+						});
+					}
+					updateStatusUi(ctx);
+					if (ctx.hasUI) {
+						ctx.ui.notify("Clarification routed to Critic.", "info");
+					}
+					return { action: "handled" };
+				}
+				return { action: "continue" };
+			}
+
+			// Starting a new Actor-Critic task cycle from idle
+			loopActive = true;
+			iterationCount = 0;
+
+			const isFirstDialog = firstDialogPending;
+			firstDialogPending = false;
+
+			if (config.formulateTaskWithCritic) {
+				const includeInstruction = !critic.hasStartedDialog;
+				const formulatePayload = buildCriticFormulatePrompt(
+					config.prompts,
+					event.text,
+					event.images,
+					includeInstruction,
+				);
+
+				updateStatusUi(ctx, "Critic formulating");
+				if (ctx.hasUI) {
+					ctx.ui.setWorkingMessage("Critic formulating task...");
+				}
+
+				let decision: Awaited<ReturnType<CriticRunner["runTurn"]>>;
+				try {
+					decision = await critic.runTurn(
+						ctx,
+						config,
+						formulatePayload.text,
+						formulatePayload.images,
+						(usage) => pi.appendUsage(usage),
+					);
+				} finally {
+					if (ctx.hasUI) {
+						ctx.ui.setWorkingMessage();
+					}
+				}
+
+				persistState();
+
+				if (decision.kind === "aborted_or_error") {
+					resetLoopTransientState();
+					updateStatusUi(ctx);
+					if (ctx.hasUI) {
+						ctx.ui.notify(decision.reason, "error");
+					}
+					return { action: "handled" };
+				}
+
+				if (decision.kind === "finished") {
+					resetLoopTransientState();
+					updateStatusUi(ctx);
+					const note = decision.assistantText || decision.summary || "Task finished.";
+					pi.sendMessage(
+						{
+							customType: CRITIQUE_MESSAGE_TYPE,
+							content: note,
+							display: true,
+						},
+						{ triggerTurn: false },
+					);
+					return { action: "handled" };
+				}
+
+				updateStatusUi(ctx);
+				return {
+					action: "transform",
+					text: decision.followUp,
+					...(event.images !== undefined ? { images: [...event.images] } : {}),
+				};
+			}
+
+			// Without Critic task formulation:
+			// Pass task description ONLY in the first dialog; subsequent idle prompts go as a one-time user update.
+			if (isFirstDialog) {
+				transientInitialTask = {
+					text: event.text,
+					images: event.images,
+				};
+			} else {
+				pendingClarifications.push({
+					text: event.text,
+					images: event.images,
+				});
+			}
+
+			updateStatusUi(ctx);
+			return { action: "continue" };
+		});
+
+		pi.on("before_agent_start", async (_event, ctx) => {
+			if (!config.enabled || !loopActive) {
+				return undefined;
+			}
+			iterationStartLeafId = ctx.sessionManager.getLeafId();
+			updateStatusUi(ctx);
+			return undefined;
+		});
+
+		pi.on("agent_before_settle", async (event, ctx) => {
+			if (!config.enabled || !loopActive) {
+				return undefined;
+			}
+
+			if (event.outcome !== "completed") {
+				resetLoopTransientState();
+				updateStatusUi(ctx);
+				return undefined;
+			}
+
+			const squashedOutput = squashIterationEntries(
+				event.context.contextEntries,
+				iterationStartLeafId,
+			);
+
+			// Consume transient first-dialog task & mid-task clarifications immediately — never retain task text.
+			const consumedTask = transientInitialTask;
+			transientInitialTask = undefined;
+
+			const consumedClarifications = pendingClarifications;
+			pendingClarifications = [];
+
+			const isCriticFirstDialog = !critic.hasStartedDialog;
+			const mergedClarifications: CriticClarification[] =
+				!isCriticFirstDialog && consumedTask !== undefined
+					? [
+							{
+								text: consumedTask.text,
+								images: consumedTask.images,
+							},
+							...consumedClarifications,
+						]
+					: consumedClarifications;
+
+			const reviewPayload = buildCriticReviewPrompt({
+				prompts: config.prompts,
+				squashedOutput,
+				initialTask: isCriticFirstDialog ? consumedTask?.text : undefined,
+				initialImages: isCriticFirstDialog ? consumedTask?.images : undefined,
+				includeCriticTask: isCriticFirstDialog,
+				clarifications: mergedClarifications,
+			});
+
+			updateStatusUi(ctx, "Critic reviewing");
+			if (ctx.hasUI) {
+				ctx.ui.setWorkingMessage("Critic reviewing...");
+			}
+
+			let decision: Awaited<ReturnType<CriticRunner["runTurn"]>>;
+			try {
+				decision = await critic.runTurn(
+					ctx,
+					config,
+					reviewPayload.text,
+					reviewPayload.images,
+					(usage) => pi.appendUsage(usage),
+				);
+			} finally {
+				if (ctx.hasUI) {
+					ctx.ui.setWorkingMessage();
+				}
+			}
+
+			persistState();
+
+			if (decision.kind === "aborted_or_error" || decision.kind === "finished") {
+				resetLoopTransientState();
+				updateStatusUi(ctx);
+				if (decision.kind === "finished" && ctx.hasUI) {
+					ctx.ui.notify("Critic concluded task.", "info");
+				} else if (decision.kind === "aborted_or_error" && ctx.hasUI) {
+					ctx.ui.notify(decision.reason, "error");
+				}
+				return undefined;
+			}
+
+			if (config.maxIterations > 0 && iterationCount >= config.maxIterations) {
+				resetLoopTransientState();
+				updateStatusUi(ctx);
+				if (ctx.hasUI) {
+					ctx.ui.notify(
+						`Actor-Critic reached maxIterations (${String(config.maxIterations)}).`,
+						"warning",
+					);
+				}
+				return undefined;
+			}
+
+			iterationCount += 1;
+			pendingFollowUpToActor = {
+				text: decision.followUp,
+				framing: config.followupFraming,
+				iteration: iterationCount,
+			};
+			updateStatusUi(ctx);
+			return undefined;
+		});
+
+		pi.on("agent_settled", async (event, ctx) => {
+			const next = pendingFollowUpToActor;
+			pendingFollowUpToActor = undefined;
+
+			if (event.aborted || next === undefined || !config.enabled) {
+				if (event.aborted) {
+					resetLoopTransientState();
+					updateStatusUi(ctx);
+				}
+				return;
+			}
+
+			if (next.framing === "user") {
+				expectingExtensionFollowUpCount += 1;
+				pi.sendUserMessage(next.text);
+			} else {
+				pi.sendMessage<CritiqueMessageDetails>(
+					{
+						customType: CRITIQUE_MESSAGE_TYPE,
+						content: formatCritiqueMessage(config.prompts, next.text),
+						display: true,
+						details: { iteration: next.iteration },
+					},
+					{ triggerTurn: true },
+				);
+			}
+		});
+	};
+}
+
+const actorCriticExtension: ExtensionFactory = createActorCriticExtension();
+
+export default actorCriticExtension;
