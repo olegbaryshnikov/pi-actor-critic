@@ -73,7 +73,7 @@ Example `.pi/actor-critic.json` (mixed-language setup — Actor in English, Crit
 
 ### Slash Commands
 
-- `/actor-critic [status | on | off | framing <user|critique> | mid-task <critic|actor> | formulate <on|off> | actor-lang <locale|default> | critic-lang <locale|default> | max <n>]`
+- `/actor-critic [status | on | off | framing <user|critique> | mid-task <critic|actor> | formulate <on|off> | actor-lang <locale|default> | critic-lang <locale|default> | model <provider/model|default> | max <n>]` (`status` includes `lastOutcome` and `lastError` diagnostics)
 - `/critic <message>` — Queue or steer a clarification exclusively to the Critic
 
 ## Development & Verification

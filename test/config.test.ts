@@ -141,15 +141,17 @@ describe("configuration parsing and resolution", () => {
 		);
 		expect(trusted.config.prompts.critiqueHeader).toBe(LOCALE_DICTIONARIES.es.critiqueHeader);
 
-		// Resetting language with null restores undefined (default behavior)
+		// Resetting language and criticModel with null restores undefined (default behavior)
 		const resetLang = loadEffectiveConfig({
 			cwd: projectDir,
 			agentDir,
 			isProjectTrusted: true,
-			runtime: { actorLanguage: null, criticLanguage: null },
+			programmatic: { criticModel: "missing-provider/nonexistent-model" },
+			runtime: { actorLanguage: null, criticLanguage: null, criticModel: null },
 		});
 		expect(resetLang.config.actorLanguage).toBeUndefined();
 		expect(resetLang.config.criticLanguage).toBeUndefined();
+		expect(resetLang.config.criticModel).toBeUndefined();
 		expect(resetLang.config.prompts.critiqueHeader).toBe(DEFAULT_CONFIG.prompts.critiqueHeader);
 	});
 

@@ -94,13 +94,18 @@ export const STATE_ENTRY_TYPE = "actor-critic-state";
 export const CRITIQUE_MESSAGE_TYPE = "actor-critic-critique";
 const STATUS_KEY = "actor-critic";
 
+export const LOOP_OUTCOMES = ["finished", "inconclusive", "error", "max_iterations"] as const;
+export type LoopOutcome = (typeof LOOP_OUTCOMES)[number];
+
+export function isLoopOutcome(value: unknown): value is LoopOutcome {
+	return typeof value === "string" && (LOOP_OUTCOMES as readonly string[]).includes(value);
+}
+
 export interface ActorCriticExtensionOptions {
 	readonly config?: PartialActorCriticConfig | undefined;
 	readonly agentDir?: string | undefined;
 	readonly modelRuntime?: ModelRuntime | undefined;
 }
-
-export type LoopOutcome = "finished" | "inconclusive" | "error" | "max_iterations";
 
 interface PersistedState {
 	readonly criticSessionFile?: string | undefined;
@@ -130,6 +135,8 @@ interface RawPersistedState {
 	readonly criticSessionFile?: unknown;
 	readonly firstDialogCompleted?: unknown;
 	readonly criticDialogStarted?: unknown;
+	readonly lastOutcome?: unknown;
+	readonly lastError?: unknown;
 	readonly runtimeOverrides?: unknown;
 }
 
@@ -151,6 +158,11 @@ function parsePersistedState(raw: unknown): PersistedState | undefined {
 		typeof record.criticDialogStarted === "boolean"
 			? record.criticDialogStarted
 			: firstDialogCompleted;
+	const lastOutcome = isLoopOutcome(record.lastOutcome) ? record.lastOutcome : undefined;
+	const lastError =
+		typeof record.lastError === "string" && record.lastError.length > 0
+			? record.lastError
+			: undefined;
 
 	let runtimeOverrides: PartialActorCriticConfig | undefined;
 	if (record.runtimeOverrides !== undefined) {
@@ -165,8 +177,27 @@ function parsePersistedState(raw: unknown): PersistedState | undefined {
 		criticSessionFile,
 		firstDialogCompleted,
 		criticDialogStarted,
+		lastOutcome,
+		lastError,
 		runtimeOverrides,
 	};
+}
+
+function reportDiagnostic(
+	ctx: ExtensionContext,
+	message: string,
+	level: "info" | "warning" | "error",
+	printInHeadless = false,
+): void {
+	if (ctx.hasUI) {
+		ctx.ui.notify(message, level);
+		return;
+	}
+	if (level === "error" || level === "warning") {
+		console.error(`[actor-critic] ${message}`);
+	} else if (printInHeadless) {
+		console.error(message);
+	}
 }
 
 const SUBCOMMANDS = [
@@ -181,6 +212,7 @@ const SUBCOMMANDS = [
 	"formulate off",
 	"actor-lang ",
 	"critic-lang ",
+	"model ",
 	"max ",
 ] as const;
 
@@ -210,6 +242,8 @@ export function createActorCriticExtension(
 		let iterationStartLeafId: string | null = null;
 		let firstDialogPending = true;
 		let sessionHydrated = false;
+		let lastOutcome: LoopOutcome | undefined;
+		let lastError: string | undefined;
 		let transientInitialTask: TransientTask | undefined;
 		let pendingClarifications: CriticClarification[] = [];
 		let pendingFollowUpToActor: PendingActorFollowUp | undefined;
@@ -230,6 +264,8 @@ export function createActorCriticExtension(
 			expectingExtensionFollowUpCount = 0;
 			runtimeOverrides = {};
 			firstDialogPending = true;
+			lastOutcome = undefined;
+			lastError = undefined;
 
 			let latestPersisted: PersistedState | undefined;
 			for (const entry of ctx.sessionManager.getBranch()) {
@@ -243,6 +279,8 @@ export function createActorCriticExtension(
 
 			if (latestPersisted !== undefined) {
 				firstDialogPending = !latestPersisted.firstDialogCompleted;
+				lastOutcome = latestPersisted.lastOutcome;
+				lastError = latestPersisted.lastError;
 				if (latestPersisted.runtimeOverrides !== undefined) {
 					runtimeOverrides = latestPersisted.runtimeOverrides;
 				}
@@ -266,7 +304,7 @@ export function createActorCriticExtension(
 			updateStatusUi(ctx);
 		}
 
-		function persistState(lastOutcome?: LoopOutcome, lastError?: string): void {
+		function persistState(): void {
 			const data: PersistedState = {
 				criticSessionFile: critic.sessionFile,
 				firstDialogCompleted: !firstDialogPending,
@@ -278,14 +316,20 @@ export function createActorCriticExtension(
 			pi.appendEntry(STATE_ENTRY_TYPE, data);
 		}
 
+		function recordOutcome(outcome: LoopOutcome, error?: string): void {
+			lastOutcome = outcome;
+			lastError = error;
+			persistState();
+		}
+
 		function refreshConfig(ctx: ExtensionContext, notifyWarnings: boolean): void {
 			let flagLayer: PartialActorCriticConfig | undefined;
 			try {
 				flagLayer = readFlagConfigLayer(pi);
 			} catch (error) {
-				if (notifyWarnings && ctx.hasUI) {
+				if (notifyWarnings) {
 					const msg = error instanceof Error ? error.message : String(error);
-					ctx.ui.notify(`actor-critic flag error: ${msg}`, "warning");
+					reportDiagnostic(ctx, `actor-critic flag error: ${msg}`, "warning");
 				}
 			}
 
@@ -300,9 +344,9 @@ export function createActorCriticExtension(
 
 			config = loaded.config;
 
-			if (notifyWarnings && ctx.hasUI) {
+			if (notifyWarnings) {
 				for (const warning of loaded.warnings) {
-					ctx.ui.notify(warning, "warning");
+					reportDiagnostic(ctx, warning, "warning");
 				}
 			}
 		}
@@ -354,7 +398,7 @@ export function createActorCriticExtension(
 
 		pi.registerCommand("actor-critic", {
 			description:
-				"Inspect or configure Actor-Critic loop (status | on | off | framing <user|critique> | mid-task <critic|actor> | formulate <on|off> | actor-lang <locale|default> | critic-lang <locale|default> | max <n>)",
+				"Inspect or configure Actor-Critic loop (status | on | off | framing <user|critique> | mid-task <critic|actor> | formulate <on|off> | actor-lang <locale|default> | critic-lang <locale|default> | model <provider/model|default> | max <n>)",
 			getArgumentCompletions: (prefix: string): AutocompleteItem[] | null => {
 				const matches = SUBCOMMANDS.filter((cmd) => cmd.startsWith(prefix)).map((cmd) => ({
 					value: cmd,
@@ -376,8 +420,10 @@ export function createActorCriticExtension(
 						`criticModel: ${config.criticModel ?? "(same as actor)"}`,
 						`criticSession: ${critic.sessionFile ?? (critic.session !== undefined ? "in-memory" : "not started")}`,
 						`loopActive: ${String(loopActive)} (iteration ${String(iterationCount)})`,
+						`lastOutcome: ${lastOutcome ?? "none"}`,
+						...(lastError !== undefined ? [`lastError: ${lastError}`] : []),
 					].join("\n");
-					ctx.ui.notify(summary, "info");
+					reportDiagnostic(ctx, summary, "info", true);
 					return;
 				}
 
@@ -393,7 +439,8 @@ export function createActorCriticExtension(
 					}
 				} else if (sub === "framing") {
 					if (!isFollowupFraming(arg)) {
-						ctx.ui.notify(
+						reportDiagnostic(
+							ctx,
 							`Usage: /actor-critic framing <${FOLLOWUP_FRAMINGS.join("|")}>`,
 							"warning",
 						);
@@ -402,7 +449,8 @@ export function createActorCriticExtension(
 					runtimeOverrides = { ...runtimeOverrides, followupFraming: arg };
 				} else if (sub === "mid-task") {
 					if (!isMidTaskInputTarget(arg)) {
-						ctx.ui.notify(
+						reportDiagnostic(
+							ctx,
 							`Usage: /actor-critic mid-task <${MID_TASK_TARGETS.join("|")}>`,
 							"warning",
 						);
@@ -411,7 +459,7 @@ export function createActorCriticExtension(
 					runtimeOverrides = { ...runtimeOverrides, midTaskInputTarget: arg };
 				} else if (sub === "formulate") {
 					if (arg !== "on" && arg !== "off") {
-						ctx.ui.notify("Usage: /actor-critic formulate <on|off>", "warning");
+						reportDiagnostic(ctx, "Usage: /actor-critic formulate <on|off>", "warning");
 						return;
 					}
 					runtimeOverrides = {
@@ -421,7 +469,8 @@ export function createActorCriticExtension(
 				} else if (sub === "actor-lang" || sub === "critic-lang") {
 					const fieldName = sub === "actor-lang" ? "actorLanguage" : "criticLanguage";
 					if (arg === undefined) {
-						ctx.ui.notify(
+						reportDiagnostic(
+							ctx,
 							`Usage: /actor-critic ${sub} <${SUPPORTED_LOCALES.join("|")}|default>`,
 							"warning",
 						);
@@ -435,26 +484,41 @@ export function createActorCriticExtension(
 							runtimeOverrides = { ...runtimeOverrides, [fieldName]: resolved };
 						} catch (error) {
 							const msg = error instanceof Error ? error.message : String(error);
-							ctx.ui.notify(msg, "warning");
+							reportDiagnostic(ctx, msg, "warning");
 							return;
 						}
 					}
+				} else if (sub === "model") {
+					if (arg === undefined) {
+						reportDiagnostic(ctx, "Usage: /actor-critic model <provider/model|default>", "warning");
+						return;
+					}
+					runtimeOverrides = {
+						...runtimeOverrides,
+						criticModel: arg === "default" || arg === "off" ? null : arg,
+					};
 				} else if (sub === "max") {
 					const parsed = Number(arg);
 					if (arg === undefined || !Number.isInteger(parsed) || parsed < 0) {
-						ctx.ui.notify("Usage: /actor-critic max <non-negative integer>", "warning");
+						reportDiagnostic(ctx, "Usage: /actor-critic max <non-negative integer>", "warning");
 						return;
 					}
 					runtimeOverrides = { ...runtimeOverrides, maxIterations: parsed };
 				} else {
-					ctx.ui.notify(`Unknown subcommand "${sub}". Run /actor-critic status.`, "warning");
+					reportDiagnostic(
+						ctx,
+						`Unknown subcommand "${sub}". Run /actor-critic status.`,
+						"warning",
+					);
 					return;
 				}
 
 				refreshConfig(ctx, false);
 				persistState();
 				updateStatusUi(ctx);
-				ctx.ui.notify("Actor-Critic configuration updated.", "info");
+				if (ctx.hasUI) {
+					ctx.ui.notify("Actor-Critic configuration updated.", "info");
+				}
 			},
 		});
 
@@ -462,7 +526,7 @@ export function createActorCriticExtension(
 			description: "Queue a clarification exclusively for the Critic",
 			handler: async (rawArgs, ctx) => {
 				if (rawArgs.trim().length === 0) {
-					ctx.ui.notify("Usage: /critic <clarification>", "warning");
+					reportDiagnostic(ctx, "Usage: /critic <clarification>", "warning");
 					return;
 				}
 				if (critic.isRunning) {
@@ -472,7 +536,9 @@ export function createActorCriticExtension(
 					pendingClarifications.push({ text: rawArgs });
 				}
 				updateStatusUi(ctx);
-				ctx.ui.notify("Clarification queued for Critic.", "info");
+				if (ctx.hasUI) {
+					ctx.ui.notify("Clarification queued for Critic.", "info");
+				}
 			},
 		});
 
@@ -482,6 +548,8 @@ export function createActorCriticExtension(
 
 		pi.on("session_shutdown", async () => {
 			sessionHydrated = false;
+			lastOutcome = undefined;
+			lastError = undefined;
 			resetLoopTransientState();
 			expectingExtensionFollowUpCount = 0;
 			critic.dispose();
@@ -561,6 +629,11 @@ export function createActorCriticExtension(
 						formulatePayload.images,
 						(usage) => pi.appendUsage(usage),
 					);
+				} catch (error) {
+					decision = {
+						kind: "aborted_or_error",
+						reason: error instanceof Error ? error.message : String(error),
+					};
 				} finally {
 					if (ctx.hasUI) {
 						ctx.ui.setWorkingMessage();
@@ -568,20 +641,18 @@ export function createActorCriticExtension(
 				}
 
 				if (decision.kind === "aborted_or_error" || decision.kind === "inconclusive") {
-					persistState(
+					recordOutcome(
 						decision.kind === "inconclusive" ? "inconclusive" : "error",
 						decision.reason,
 					);
 					resetLoopTransientState();
 					updateStatusUi(ctx);
-					if (ctx.hasUI) {
-						ctx.ui.notify(decision.reason, "error");
-					}
+					reportDiagnostic(ctx, decision.reason, "error");
 					return { action: "handled" };
 				}
 
 				if (decision.kind === "finished") {
-					persistState("finished");
+					recordOutcome("finished");
 					resetLoopTransientState();
 					updateStatusUi(ctx);
 					const fallbackNote = getLocaleMessages(
@@ -620,28 +691,27 @@ export function createActorCriticExtension(
 			const isActorFirstDialog = firstDialogPending;
 			firstDialogPending = false;
 
-			if (isActorFirstDialog) {
+			if (!critic.hasStartedDialog) {
 				transientInitialTask = {
 					text: event.text,
 					images: event.images,
 				};
-				updateStatusUi(ctx);
-				if (config.actorLanguage !== undefined) {
-					return {
-						action: "transform",
-						text: applyActorInitialLanguage(event.text, config.actorLanguage),
-						...(event.images !== undefined ? { images: [...event.images] } : {}),
-					};
-				}
-				return { action: "continue" };
+			} else {
+				pendingClarifications.push({
+					text: event.text,
+					images: event.images,
+				});
 			}
 
-			pendingClarifications.push({
-				text: event.text,
-				images: event.images,
-			});
-
 			updateStatusUi(ctx);
+			if (isActorFirstDialog && config.actorLanguage !== undefined) {
+				return {
+					action: "transform",
+					text: applyActorInitialLanguage(event.text, config.actorLanguage),
+					...(event.images !== undefined ? { images: [...event.images] } : {}),
+				};
+			}
+
 			return { action: "continue" };
 		});
 
@@ -716,6 +786,11 @@ export function createActorCriticExtension(
 					reviewPayload.images,
 					(usage) => pi.appendUsage(usage),
 				);
+			} catch (error) {
+				decision = {
+					kind: "aborted_or_error",
+					reason: error instanceof Error ? error.message : String(error),
+				};
 			} finally {
 				if (ctx.hasUI) {
 					ctx.ui.setWorkingMessage();
@@ -723,17 +798,15 @@ export function createActorCriticExtension(
 			}
 
 			if (decision.kind === "aborted_or_error" || decision.kind === "inconclusive") {
-				persistState(decision.kind === "inconclusive" ? "inconclusive" : "error", decision.reason);
+				recordOutcome(decision.kind === "inconclusive" ? "inconclusive" : "error", decision.reason);
 				resetLoopTransientState();
 				updateStatusUi(ctx);
-				if (ctx.hasUI) {
-					ctx.ui.notify(decision.reason, "error");
-				}
+				reportDiagnostic(ctx, decision.reason, "error");
 				return undefined;
 			}
 
 			if (decision.kind === "finished") {
-				persistState("finished");
+				recordOutcome("finished");
 				resetLoopTransientState();
 				updateStatusUi(ctx);
 				if (ctx.hasUI) {
@@ -743,15 +816,14 @@ export function createActorCriticExtension(
 			}
 
 			if (config.maxIterations > 0 && iterationCount >= config.maxIterations) {
-				persistState("max_iterations");
+				recordOutcome("max_iterations");
 				resetLoopTransientState();
 				updateStatusUi(ctx);
-				if (ctx.hasUI) {
-					ctx.ui.notify(
-						`Actor-Critic reached maxIterations (${String(config.maxIterations)}).`,
-						"warning",
-					);
-				}
+				reportDiagnostic(
+					ctx,
+					`Actor-Critic reached maxIterations (${String(config.maxIterations)}).`,
+					"warning",
+				);
 				return undefined;
 			}
 

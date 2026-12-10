@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -19,7 +19,7 @@ import {
 	SettingsManager,
 	createAgentSession,
 } from "@earendil-works/pi-coding-agent";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	CRITIQUE_MESSAGE_TYPE,
 	FINISH_TASK_TOOL_NAME,
@@ -1017,5 +1017,347 @@ export default function (pi: ExtensionAPI): void {
 		expect(criticPromptsSeen[0]?.[0]).toContain("Keep it clear, but simplify as possible.");
 		// Actor received untrimmed wsCriticFollowUp under `# Agent critique`
 		expect(actorPromptsSeen[1]?.[1]).toBe(`# Agent critique\n${wsCriticFollowUp}`);
+	});
+
+	it("recovers cleanly from Critic initialization/execution exceptions in review mode without swallowing subsequent prompts or replaying failed tasks", async () => {
+		const stderrSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		try {
+			const harness = await createHarness({
+				config: {
+					criticModel: "missing-provider/nonexistent-model",
+				},
+			});
+
+			const actorTurns: string[][] = [];
+			const criticTurns: string[][] = [];
+
+			harness.actorFaux.setResponses([
+				(ctx) => {
+					actorTurns.push(getUserMessages(ctx));
+					return fauxAssistantMessage("Actor output for task ONE.");
+				},
+				(ctx) => {
+					actorTurns.push(getUserMessages(ctx));
+					return fauxAssistantMessage("Actor output for task TWO.");
+				},
+				(ctx) => {
+					actorTurns.push(getUserMessages(ctx));
+					return fauxAssistantMessage("Actor output for task THREE (iter 1).");
+				},
+				(ctx) => {
+					actorTurns.push(getUserMessages(ctx));
+					return fauxAssistantMessage("Actor output for task THREE (iter 2).");
+				},
+			]);
+
+			harness.criticFaux.setResponses([
+				(ctx) => {
+					criticTurns.push(getUserMessages(ctx));
+					return fauxAssistantMessage("Add edge-case check to task THREE.");
+				},
+				(ctx) => {
+					criticTurns.push(getUserMessages(ctx));
+					return fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, {})]);
+				},
+			]);
+
+			// 1. Task 1 fails Critic model resolution during agent_before_settle
+			await harness.session.prompt("Implement task ONE");
+			expect(actorTurns).toHaveLength(1);
+			expect(criticTurns).toHaveLength(0);
+
+			const statesAfterTask1 = harness.session.sessionManager
+				.getEntries()
+				.filter((e) => e.type === "custom" && e.customType === STATE_ENTRY_TYPE);
+			const state1 = statesAfterTask1[statesAfterTask1.length - 1];
+			const state1Data =
+				state1?.type === "custom"
+					? (state1.data as { lastOutcome?: string; lastError?: string })
+					: undefined;
+			expect(state1Data?.lastOutcome).toBe("error");
+			expect(state1Data?.lastError).toMatch(
+				/Critic model "missing-provider\/nonexistent-model" could not be resolved/,
+			);
+
+			// 2. Subsequent prompt BEFORE fixing config must NOT be swallowed into pendingClarifications
+			await harness.session.prompt("Implement task TWO");
+			expect(actorTurns).toHaveLength(2);
+			expect(actorTurns[1]?.[1]).toBe("Implement task TWO");
+			expect(criticTurns).toHaveLength(0);
+
+			// 3. Correct Critic configuration via /actor-critic model and run Task 3
+			await harness.session.prompt("/actor-critic model faux-critic/critic-v1");
+			await harness.session.prompt("Implement task THREE");
+
+			// Actor ran Task 3 + Critic's follow-up
+			expect(actorTurns).toHaveLength(4);
+			expect(criticTurns).toHaveLength(2);
+
+			// Critic received ONLY Task 3 — neither Task 1 nor Task 2 was replayed or re-injected
+			expect(criticTurns[0]?.[0]).toContain("# Task other agent is doing\nImplement task THREE");
+			expect(criticTurns[0]?.[0]).not.toContain("Implement task ONE");
+			expect(criticTurns[0]?.[0]).not.toContain("Implement task TWO");
+
+			const statesAfterTask3 = harness.session.sessionManager
+				.getEntries()
+				.filter((e) => e.type === "custom" && e.customType === STATE_ENTRY_TYPE);
+			const state3 = statesAfterTask3[statesAfterTask3.length - 1];
+			const state3Data =
+				state3?.type === "custom"
+					? (state3.data as { lastOutcome?: string; lastError?: string })
+					: undefined;
+			expect(state3Data?.lastOutcome).toBe("finished");
+			expect(state3Data?.lastError).toBeUndefined();
+
+			// Also verify runtime execution exceptions inside session.prompt (e.g. unauthenticated built-in provider)
+			await harness.session.prompt("/actor-critic model anthropic/claude-sonnet-4-6");
+			harness.actorFaux.setResponses([() => fauxAssistantMessage("Actor output for task FOUR.")]);
+			await harness.session.prompt("Implement task FOUR");
+
+			const statesAfterTask4 = harness.session.sessionManager
+				.getEntries()
+				.filter((e) => e.type === "custom" && e.customType === STATE_ENTRY_TYPE);
+			const state4 = statesAfterTask4[statesAfterTask4.length - 1];
+			const state4Data =
+				state4?.type === "custom"
+					? (state4.data as { lastOutcome?: string; lastError?: string })
+					: undefined;
+			expect(state4Data?.lastOutcome).toBe("error");
+			expect(state4Data?.lastError).toMatch(/No API key found|anthropic/i);
+		} finally {
+			stderrSpy.mockRestore();
+		}
+	});
+
+	it("recovers cleanly from Critic exceptions in formulateTaskWithCritic mode without claiming completion or replaying failed queries", async () => {
+		const stderrSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		try {
+			const harness = await createHarness({
+				config: {
+					formulateTaskWithCritic: true,
+					criticModel: "missing-provider/nonexistent-model",
+				},
+			});
+
+			const actorTurns: string[][] = [];
+			const criticTurns: string[][] = [];
+
+			harness.actorFaux.setResponses([
+				(ctx) => {
+					actorTurns.push(getUserMessages(ctx));
+					return fauxAssistantMessage("Implemented formulated task TWO.");
+				},
+			]);
+
+			harness.criticFaux.setResponses([
+				(ctx) => {
+					criticTurns.push(getUserMessages(ctx));
+					return fauxAssistantMessage("Concrete task for query TWO.");
+				},
+				(ctx) => {
+					criticTurns.push(getUserMessages(ctx));
+					return fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, {})]);
+				},
+			]);
+
+			// 1. Query 1 fails Critic setup during input formulation
+			await harness.session.prompt("Formulate query ONE");
+			expect(actorTurns).toHaveLength(0);
+			expect(criticTurns).toHaveLength(0);
+			// Must NOT emit a fake completion message
+			expect(
+				harness.session.messages.some(
+					(m) => m.role === "custom" && m.customType === CRITIQUE_MESSAGE_TYPE,
+				),
+			).toBe(false);
+
+			// 2. Subsequent prompt BEFORE fixing config must NOT be swallowed into pendingClarifications
+			await harness.session.prompt("Formulate query TWO before fix");
+			expect(actorTurns).toHaveLength(0);
+
+			// 3. Fix Critic model via /actor-critic model and submit Query 3
+			await harness.session.prompt("/actor-critic model faux-critic/critic-v1");
+			await harness.session.prompt("Formulate query THREE");
+
+			expect(actorTurns).toHaveLength(1);
+			expect(actorTurns[0]).toEqual(["Concrete task for query TWO."]);
+			expect(criticTurns).toHaveLength(2);
+			// Critic received ONLY Query 3 with full initial instructions — prior failed queries were never replayed
+			expect(criticTurns[0]?.[0]).toContain("# User query\nFormulate query THREE");
+			expect(criticTurns[0]?.[0]).not.toContain("Formulate query ONE");
+			expect(criticTurns[0]?.[0]).not.toContain("Formulate query TWO");
+		} finally {
+			stderrSpy.mockRestore();
+		}
+	});
+
+	it("preserves and restores lastOutcome and lastError across session reopen and exposes them in /actor-critic status", async () => {
+		const stderrLines: string[] = [];
+		const stderrSpy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+			stderrLines.push(args.map((a) => String(a)).join(" "));
+		});
+
+		try {
+			const sharedWorkspace = makeTempDir("pi-ac-reopen-diag-ws-");
+			const sharedAgentDir = makeTempDir("pi-ac-reopen-diag-agent-");
+
+			// Session 1: fails Critic resolution and persists lastOutcome + lastError to .jsonl
+			const session1 = await createHarness({
+				cwd: sharedWorkspace,
+				agentDir: sharedAgentDir,
+				persistentSession: true,
+				config: {
+					criticModel: "missing-provider/nonexistent-model",
+				},
+			});
+			session1.actorFaux.setResponses([() => fauxAssistantMessage("Drafted implementation.")]);
+
+			await session1.session.prompt("Build initial draft");
+
+			const actorSessionFile = session1.session.sessionFile;
+			expect(actorSessionFile).toBeDefined();
+			session1.session.dispose();
+
+			// Session 2: reopen the persisted .jsonl session and inspect `/actor-critic status`
+			stderrLines.length = 0;
+			const session2 = await createHarness({
+				cwd: sharedWorkspace,
+				agentDir: sharedAgentDir,
+				existingSessionFile: actorSessionFile,
+				config: {
+					criticModel: "missing-provider/nonexistent-model",
+				},
+			});
+
+			const notifications: Array<{ message: string; level?: string | undefined }> = [];
+			await session2.session.bindExtensions({
+				uiContext: {
+					notify: (message: string, type?: "info" | "warning" | "error") => {
+						notifications.push({ message, level: type });
+					},
+					setStatus: () => {},
+					setWorkingMessage: () => {},
+					theme: {
+						fg: (_color: string, text: string) => text,
+						bg: (_color: string, text: string) => text,
+					},
+				} as never,
+			});
+
+			await session2.session.prompt("/actor-critic status");
+
+			const statusNotice = notifications.find((n) => n.message.includes("lastOutcome:"));
+			expect(statusNotice).toBeDefined();
+			expect(statusNotice?.message).toContain("lastOutcome: error");
+			expect(statusNotice?.message).toContain(
+				'lastError: Critic model "missing-provider/nonexistent-model" could not be resolved',
+			);
+
+			// Changing another setting via /actor-critic preserves restored lastOutcome and lastError
+			await session2.session.prompt("/actor-critic max 4");
+			notifications.length = 0;
+			await session2.session.prompt("/actor-critic status");
+			const updatedStatus = notifications.find((n) => n.message.includes("lastOutcome:"));
+			expect(updatedStatus?.message).toContain("maxIterations: 4");
+			expect(updatedStatus?.message).toContain("lastOutcome: error");
+			expect(updatedStatus?.message).toContain(
+				'lastError: Critic model "missing-provider/nonexistent-model" could not be resolved',
+			);
+
+			session2.session.dispose();
+		} finally {
+			stderrSpy.mockRestore();
+		}
+	});
+
+	it("visibly reports Critic failures on stderr in real pi -p print mode without claiming completion", () => {
+		const extensionPath = resolve(import.meta.dirname, "../src/index.ts");
+		const piCliJs = resolve(
+			import.meta.dirname,
+			"../node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+		);
+		const nodeBinDir = dirname(process.execPath);
+		const workDir = makeTempDir("pi-ac-print-mode-");
+		const agentDir = makeTempDir("pi-ac-print-agent-");
+		const mockProviderExt = join(agentDir, "mock-provider.ts");
+
+		writeFileSync(
+			mockProviderExt,
+			`
+import { fauxProvider, fauxAssistantMessage } from "@earendil-works/pi-ai";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+export default function (pi: ExtensionAPI): void {
+	const faux = fauxProvider({
+		provider: "faux-print",
+		models: [{ id: "actor-v1", name: "Print Actor" }],
+	});
+	faux.setResponses([fauxAssistantMessage("Actor finished work.")]);
+	pi.registerProvider(faux.provider);
+}
+`,
+		);
+
+		const baseArgs = [
+			piCliJs,
+			"-p",
+			"--no-session",
+			"--no-extensions",
+			"--no-skills",
+			"--no-prompt-templates",
+			"--no-themes",
+			"--no-context-files",
+			"--agent-dir",
+			agentDir,
+			"-e",
+			mockProviderExt,
+			"-e",
+			extensionPath,
+			"--model",
+			"faux-print/actor-v1",
+			"--critic-model",
+			"missing-provider/nonexistent-model",
+		];
+
+		const env = {
+			...process.env,
+			PATH: `${nodeBinDir}:${process.env["PATH"] ?? ""}`,
+			PI_OFFLINE: "1",
+		};
+
+		// 1. Standard review mode in `pi -p`: Actor runs, Critic fails -> stderr reports error, never claims Critic completion
+		const reviewRun = spawnSync(process.execPath, [...baseArgs, "Run print-mode task"], {
+			cwd: workDir,
+			encoding: "utf-8",
+			env,
+			timeout: 20_000,
+		});
+
+		expect(reviewRun.status).toBe(0);
+		expect(reviewRun.stdout.trim()).toBe("Actor finished work.");
+		expect(reviewRun.stderr).toContain(
+			'[actor-critic] Critic model "missing-provider/nonexistent-model" could not be resolved',
+		);
+		expect(reviewRun.stdout).not.toContain("Critic concluded task");
+		expect(reviewRun.stdout).not.toContain("Task finished");
+
+		// 2. formulateTaskWithCritic mode in `pi -p`: Critic fails before Actor -> stdout stays empty (never claims completion) and stderr visibly reports failure
+		const formulateRun = spawnSync(
+			process.execPath,
+			[...baseArgs, "--formulate-task", "--", "Run print-mode formulated task"],
+			{
+				cwd: workDir,
+				encoding: "utf-8",
+				env,
+				timeout: 20_000,
+			},
+		);
+
+		expect(formulateRun.status).toBe(0);
+		expect(formulateRun.stdout.trim()).toBe("");
+		expect(formulateRun.stderr).toContain(
+			'[actor-critic] Critic model "missing-provider/nonexistent-model" could not be resolved',
+		);
+		expect(formulateRun.stdout).not.toContain("Task finished");
 	});
 });

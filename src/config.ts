@@ -55,7 +55,7 @@ export interface PartialActorCriticConfig {
 	readonly maxIterations?: number | undefined;
 	readonly actorLanguage?: string | null | undefined;
 	readonly criticLanguage?: string | null | undefined;
-	readonly criticModel?: string | undefined;
+	readonly criticModel?: string | null | undefined;
 	readonly criticThinkingLevel?: ThinkingLevel | undefined;
 	readonly criticTools?: readonly string[] | undefined;
 	readonly prompts?: Partial<ActorCriticPromptsConfig> | undefined;
@@ -206,7 +206,11 @@ export function parsePartialConfig(raw: unknown): PartialActorCriticConfig {
 
 	const criticModelRaw = record.criticModel;
 	const criticModel =
-		criticModelRaw !== undefined ? parseNonEmptyString(criticModelRaw, "criticModel") : undefined;
+		criticModelRaw === null
+			? null
+			: criticModelRaw !== undefined
+				? parseNonEmptyString(criticModelRaw, "criticModel")
+				: undefined;
 
 	const criticThinkingRaw = record.criticThinkingLevel;
 	if (criticThinkingRaw !== undefined && !isThinkingLevel(criticThinkingRaw)) {
@@ -360,8 +364,10 @@ export function mergeConfigs(
 		} else if (layer.criticLanguage !== undefined) {
 			criticLanguage = resolveLocale(layer.criticLanguage, "criticLanguage");
 		}
-		if (layer.criticModel !== undefined) {
-			criticModel = layer.criticModel;
+		if (layer.criticModel === null) {
+			criticModel = undefined;
+		} else if (layer.criticModel !== undefined) {
+			criticModel = parseNonEmptyString(layer.criticModel, "criticModel");
 		}
 		if (layer.criticThinkingLevel !== undefined) {
 			criticThinkingLevel = layer.criticThinkingLevel;

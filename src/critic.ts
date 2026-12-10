@@ -305,7 +305,16 @@ export class CriticRunner {
 		images: readonly ImageContent[],
 		onUsage?: ((record: UsageRecord) => void) | undefined,
 	): Promise<CriticDecision> {
-		const session = await this.#ensureSession(ctx, config);
+		let session: AgentSession;
+		try {
+			session = await this.#ensureSession(ctx, config);
+		} catch (error) {
+			return {
+				kind: "aborted_or_error",
+				reason: error instanceof Error ? error.message : String(error),
+			};
+		}
+
 		const startIndex = session.messages.length;
 		this.#taskFinishedInTurn = false;
 		this.#finishSummary = undefined;
@@ -332,12 +341,23 @@ export class CriticRunner {
 				expandPromptTemplates: false,
 				...(images.length > 0 ? { images: [...images] } : {}),
 			});
+		} catch (error) {
+			if (session.messages.length > 0) {
+				this.#hasStartedDialog = true;
+			}
+			this.#restoredSessionFile = session.sessionFile;
+			return {
+				kind: "aborted_or_error",
+				reason: error instanceof Error ? error.message : String(error),
+			};
 		} finally {
 			unsubscribe();
 			this.#isRunningTurn = false;
 		}
 
-		this.#hasStartedDialog = true;
+		if (session.messages.length > 0) {
+			this.#hasStartedDialog = true;
+		}
 		this.#restoredSessionFile = session.sessionFile;
 
 		const turnAssistants: AssistantMessage[] = [];
