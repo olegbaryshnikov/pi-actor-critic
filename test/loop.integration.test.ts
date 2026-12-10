@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import {
 	type FauxProviderHandle,
 	type Message,
@@ -552,17 +552,24 @@ describe("pi-actor-critic end-to-end integration", () => {
 
 	it("loads cleanly in the installed pi CLI binary via jiti with all extension flags registered", () => {
 		const extensionPath = resolve(import.meta.dirname, "../src/index.ts");
-		const piBin = "/home/user/.local/node22/bin/pi";
-		const nodeBinDir = "/home/user/.local/node22/bin";
+		const piCliJs = resolve(
+			import.meta.dirname,
+			"../node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+		);
+		const nodeBinDir = dirname(process.execPath);
 
-		const helpOutput = execFileSync(piBin, ["--no-extensions", "-e", extensionPath, "--help"], {
-			encoding: "utf-8",
-			env: {
-				...process.env,
-				PATH: `${nodeBinDir}:${process.env["PATH"] ?? ""}`,
-				PI_OFFLINE: "1",
+		const helpOutput = execFileSync(
+			process.execPath,
+			[piCliJs, "--no-extensions", "-e", extensionPath, "--help"],
+			{
+				encoding: "utf-8",
+				env: {
+					...process.env,
+					PATH: `${nodeBinDir}:${process.env["PATH"] ?? ""}`,
+					PI_OFFLINE: "1",
+				},
 			},
-		});
+		);
 
 		expect(helpOutput).toContain("--actor-critic");
 		expect(helpOutput).toContain("--no-actor-critic");
@@ -613,8 +620,11 @@ describe("pi-actor-critic end-to-end integration", () => {
 
 	it("executes a full multi-iteration Actor-Critic loop through the real pi CLI in print mode (-p)", () => {
 		const extensionPath = resolve(import.meta.dirname, "../src/index.ts");
-		const piBin = "/home/user/.local/node22/bin/pi";
-		const nodeBinDir = "/home/user/.local/node22/bin";
+		const piCliJs = resolve(
+			import.meta.dirname,
+			"../node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+		);
+		const nodeBinDir = dirname(process.execPath);
 		const workDir = makeTempDir("pi-ac-cli-e2e-");
 		const agentDir = makeTempDir("pi-ac-cli-agent-");
 		const mockProviderExt = join(agentDir, "mock-provider.ts");
@@ -655,8 +665,9 @@ export default function (pi: ExtensionAPI): void {
 		);
 
 		const stdout = execFileSync(
-			piBin,
+			process.execPath,
 			[
+				piCliJs,
 				"-p",
 				"--no-session",
 				"--no-extensions",
