@@ -4,6 +4,7 @@ import type {
 	ExtensionContext,
 	ExtensionFactory,
 	ModelRuntime,
+	Theme,
 } from "@earendil-works/pi-coding-agent";
 import { type AutocompleteItem, Box, Text } from "@earendil-works/pi-tui";
 import {
@@ -29,6 +30,7 @@ import {
 	formatActorInitialPrompt,
 	formatClarificationMessage,
 	formatCritiqueMessage,
+	resolveCompletionMessage,
 	squashIterationEntries,
 } from "./prompts.ts";
 
@@ -94,6 +96,7 @@ export {
 	formatActorInitialPrompt,
 	formatClarificationMessage,
 	formatCritiqueMessage,
+	resolveCompletionMessage,
 	squashAssistantMessages,
 	squashIterationEntries,
 } from "./prompts.ts";
@@ -113,6 +116,7 @@ export {
 
 export const STATE_ENTRY_TYPE = "actor-critic-state";
 export const CRITIQUE_MESSAGE_TYPE = "actor-critic-critique";
+export const COMPLETION_ENTRY_TYPE = "actor-critic-completion";
 const STATUS_KEY = "actor-critic";
 
 export const LOOP_OUTCOMES = ["finished", "inconclusive", "error", "max_iterations"] as const;
@@ -126,6 +130,10 @@ export interface ActorCriticExtensionOptions {
 	readonly config?: PartialActorCriticConfig | undefined;
 	readonly agentDir?: string | undefined;
 	readonly modelRuntime?: ModelRuntime | undefined;
+}
+
+export interface CompletionEntryData {
+	readonly message: string;
 }
 
 interface PersistedState {
@@ -398,9 +406,37 @@ export function createActorCriticExtension(
 			}
 		}
 
+		function renderCriticBox(
+			theme: Theme,
+			body: string,
+			iteration?: number | undefined,
+			paddingX = 1,
+		): Box {
+			const iterLabel = iteration !== undefined ? ` #${iteration}` : "";
+			const badge = theme.fg("accent", `[Critic${iterLabel}]`);
+			const box = new Box(paddingX, 1, (text) => theme.bg("customMessageBg", text));
+			box.addChild(new Text(`${badge}\n${body}`, 0, 0));
+			return box;
+		}
+
+		function deliverCompletionMessage(ctx: ExtensionContext, summary: string | undefined): void {
+			const message = resolveCompletionMessage(config.prompts, summary);
+			pi.appendEntry<CompletionEntryData>(COMPLETION_ENTRY_TYPE, { message });
+			if (ctx.mode === "tui") {
+				return;
+			}
+			if (ctx.hasUI) {
+				ctx.ui.notify(message, "info");
+				return;
+			}
+			if (ctx.mode === "print") {
+				console.error(`[Critic] ${message}`);
+			}
+		}
+
 		pi.registerMessageRenderer<CritiqueMessageDetails>(
 			CRITIQUE_MESSAGE_TYPE,
-			(message, { expanded, outputPad }, theme) => {
+			(message, { outputPad }, theme) => {
 				const rawText =
 					typeof message.content === "string"
 						? message.content
@@ -409,13 +445,22 @@ export function createActorCriticExtension(
 								.map((part) => part.text)
 								.join("\n");
 
-				const iterLabel =
-					message.details?.iteration !== undefined ? ` #${message.details.iteration}` : "";
-				const badge = theme.fg("accent", `[Critic${iterLabel}]`);
-				const body = expanded ? rawText : rawText;
-				const box = new Box(outputPad, 1, (text) => theme.bg("customMessageBg", text));
-				box.addChild(new Text(`${badge}\n${body}`, 0, 0));
-				return box;
+				return renderCriticBox(theme, rawText, message.details?.iteration, outputPad);
+			},
+		);
+
+		pi.registerEntryRenderer<CompletionEntryData>(
+			COMPLETION_ENTRY_TYPE,
+			(entry, _options, theme) => {
+				const rawData: unknown = entry.data;
+				const message =
+					isPlainObject(rawData) && typeof rawData["message"] === "string"
+						? rawData["message"]
+						: undefined;
+				if (message === undefined || message.trim().length === 0) {
+					return undefined;
+				}
+				return renderCriticBox(theme, message);
 			},
 		);
 
@@ -678,16 +723,7 @@ export function createActorCriticExtension(
 					recordOutcome("finished");
 					resetLoopTransientState();
 					updateStatusUi(ctx);
-					const note =
-						decision.assistantText || decision.summary || config.prompts.taskFinishedNote;
-					pi.sendMessage(
-						{
-							customType: CRITIQUE_MESSAGE_TYPE,
-							content: note,
-							display: true,
-						},
-						{ triggerTurn: false },
-					);
+					deliverCompletionMessage(ctx, decision.summary);
 					return { action: "handled" };
 				}
 
@@ -836,9 +872,7 @@ export function createActorCriticExtension(
 				recordOutcome("finished");
 				resetLoopTransientState();
 				updateStatusUi(ctx);
-				if (ctx.hasUI) {
-					ctx.ui.notify("Critic concluded task.", "info");
-				}
+				deliverCompletionMessage(ctx, decision.summary);
 				return undefined;
 			}
 

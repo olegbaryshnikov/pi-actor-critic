@@ -24,7 +24,6 @@ export type CriticDecision =
 	| {
 			readonly kind: "finished";
 			readonly summary?: string | undefined;
-			readonly assistantText: string;
 	  }
 	| {
 			readonly kind: "followup";
@@ -51,7 +50,9 @@ interface FinishTaskDetails {
 
 const finishTaskSchema = Type.Object({
 	summary: Type.Optional(
-		Type.String({ description: "Optional brief note confirming task completion" }),
+		Type.String({
+			description: "Short completion message summarizing the finished task",
+		}),
 	),
 });
 
@@ -123,20 +124,6 @@ export function resolveCriticModel(
 	}
 
 	throw new Error(`Critic model "${configuredModel}" could not be resolved`);
-}
-
-function extractFinalTurnText(messages: readonly AssistantMessage[]): string {
-	for (let i = messages.length - 1; i >= 0; i -= 1) {
-		const msg = messages[i];
-		if (msg === undefined) {
-			continue;
-		}
-		const text = extractAssistantText(msg);
-		if (text.length > 0) {
-			return text;
-		}
-	}
-	return "";
 }
 
 export class CriticRunner {
@@ -227,6 +214,20 @@ export class CriticRunner {
 				};
 			},
 		});
+	}
+
+	#readFinishedDecision(): CriticDecision | undefined {
+		if (!this.#taskFinishedInTurn) {
+			return undefined;
+		}
+		const summary =
+			this.#finishSummary !== undefined && this.#finishSummary.trim().length > 0
+				? this.#finishSummary
+				: undefined;
+		return {
+			kind: "finished",
+			...(summary !== undefined ? { summary } : {}),
+		};
 	}
 
 	async #ensureSession(ctx: ExtensionContext, config: ActorCriticConfig): Promise<AgentSession> {
@@ -378,13 +379,9 @@ export class CriticRunner {
 			};
 		}
 
-		if (this.#taskFinishedInTurn) {
-			const assistantText = extractFinalTurnText(turnAssistants);
-			return {
-				kind: "finished",
-				summary: this.#finishSummary,
-				assistantText,
-			};
+		const finished = this.#readFinishedDecision();
+		if (finished !== undefined) {
+			return finished;
 		}
 
 		if (lastAssistant === undefined) {

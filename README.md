@@ -8,7 +8,7 @@ Minimalist Actor-Critic loop extension for [`pi`](https://pi.dev) (`@earendil-wo
 
 1. **Squashed iteration handoff**: At the end of each Actor iteration, its assistant text messages (including any in-session compaction summary produced during that iteration) are squashed into a single block verbatim and passed to the Critic.
 2. **Repo-inspecting Critic**: Running in the same `cwd` with inspection tools (`read`, `bash`, `grep`, `find`, `ls`), the Critic verifies task execution, code, tests, and repository state against the task objectives.
-3. **Autonomous verdict**: The Critic either concludes the loop by calling `finish_task` or writes a follow-up prompt for the Actor — framed either transparently as an ordinary user message (`"user"`) or explicitly labeled as agent critique (`"critique"`).
+3. **Autonomous verdict & completion message**: The Critic either concludes the loop by calling `finish_task` (with a short completion message in `summary`, falling back to localized `taskFinishedNote` if omitted — delivered in interactive transcripts and on `stderr` in `pi -p` print mode without entering Actor's LLM context) or writes a follow-up prompt for the Actor — framed either transparently as an ordinary user message (`"user"`) or explicitly labeled as agent critique (`"critique"`).
 4. **Mid-task user clarifications**: User messages submitted while the loop is active route exclusively to the Critic alongside subsequent squashed outputs (or steer the Critic immediately if it is mid-review), steering follow-ups without directly interrupting the Actor.
 5. **Optional Critic task formulation**: When `formulateTaskWithCritic` is enabled, the Critic inspects the repo and formulates the concrete initial task prompt for the Actor from the user's query.
 6. **First-dialog-only task & language setup**: Both sessions are continuous ordinary agent-user dialogs. The task description and any configured language preference are delivered **only** in the first dialog — never stored in session state and never re-injected on later turns.
@@ -64,18 +64,19 @@ Example `.pi/actor-critic.json` (mixed-language setup — Actor in English, Crit
 Every prompt and instruction can be customized in `prompts` as either an inline string or a UTF-8 file reference (`{ "file": "./relative-or-absolute.md" }`):
 
 - **Relative file resolution & trust**: Relative `{ "file": "..." }` paths resolve against the directory of the declaring config file (`~/.pi/agent/` for global config, `.pi/` for trusted project config). Untrusted project configs (`.pi/actor-critic.json` when `ctx.isProjectTrusted()` is `false`) and relative programmatic file paths in untrusted workspaces are ignored.
-- **Single-pass plain-text placeholders**: Placeholders use `{{name}}`, are validated per template on load, and interpolate once without evaluating expressions, recursively interpreting inserted values, escaping code, or trimming whitespace. Empty optional instruction/clarification slots (`{{clarifications}}`, `{{clarityInstruction}}`, `{{languageInstruction}}`) collapse their surrounding blank separator lines cleanly.
+- **Single-pass plain-text placeholders**: Placeholders use `{{name}}`, are validated per template on load, and interpolate once without evaluating expressions, recursively interpreting inserted values, escaping code, or trimming whitespace. Empty optional instruction/clarification slots (`{{clarifications}}`, `{{clarityInstruction}}`, `{{completionInstruction}}`, `{{languageInstruction}}`) collapse their surrounding blank separator lines cleanly.
 
 | `prompts` Key | Recipient Default | Allowed Placeholders | Used When |
 | --- | --- | --- | --- |
 | `actorInitial` | `actorLanguage` | `{{task}}`, `{{languageInstruction}}` | Actor's first dialog only |
-| `criticInitialReview` | `criticLanguage` | `{{task}}`, `{{clarifications}}`, `{{output}}`, `{{clarityInstruction}}`, `{{languageInstruction}}` | Critic's first review dialog only |
+| `criticInitialReview` | `criticLanguage` | `{{task}}`, `{{clarifications}}`, `{{output}}`, `{{clarityInstruction}}`, `{{completionInstruction}}`, `{{languageInstruction}}` | Critic's first review dialog only |
 | `criticReview` | `criticLanguage` | `{{clarifications}}`, `{{output}}` | Subsequent Critic review turns |
-| `formulateInitial` | `criticLanguage` | `{{task}}`, `{{query}}`, `{{clarityInstruction}}`, `{{languageInstruction}}` | Critic's first task-formulation dialog (`formulateTaskWithCritic: true`) |
+| `formulateInitial` | `criticLanguage` | `{{task}}`, `{{query}}`, `{{clarityInstruction}}`, `{{completionInstruction}}`, `{{languageInstruction}}` | Critic's first task-formulation dialog (`formulateTaskWithCritic: true`) |
 | `formulateFollowup` | `criticLanguage` | `{{task}}`, `{{query}}` | Subsequent Critic task-formulation turns |
 | `clarification` | `criticLanguage` | `{{clarifications}}` | Mid-task clarifications and `/critic` steering |
 | `critique` | `actorLanguage` | `{{followup}}` | Critic follow-ups sent to Actor when `followupFraming` is `"critique"` |
 | `clarityInstruction` | `criticLanguage` | _(none)_ | Initial Critic clarity guidance (`{{clarityInstruction}}`) |
+| `completionInstruction` | `criticLanguage` | _(none)_ | Initial Critic `finish_task.summary` completion guidance (`{{completionInstruction}}`) |
 | `actorLanguageInstruction` | `actorLanguage` | `{{language}}` | Actor initial language instruction (`{{languageInstruction}}`) |
 | `criticLanguageInstruction` | `criticLanguage` | `{{language}}`, `{{criticLanguage}}` | Direct override for Critic initial language instruction |
 | `criticRespondInLanguage` | `criticLanguage` | `{{criticLanguage}}` | Critic working-language clause when `criticLanguage` is set |

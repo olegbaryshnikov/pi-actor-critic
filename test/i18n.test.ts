@@ -48,16 +48,22 @@ describe("i18n locale resolution and dictionary completeness", () => {
 			expect(dict.userQueryHeader.startsWith("# ")).toBe(true);
 			expect(dict.critiqueHeader.startsWith("# ")).toBe(true);
 
-			// Machine-facing tool identifier finish_task must remain verbatim in every locale
+			// Machine-facing tool identifier finish_task and summary parameter must remain verbatim in every locale
 			expect(dict.criticTask).toContain(FINISH_TASK_TOOL_NAME);
 			expect(dict.formulateTask).toContain(FINISH_TASK_TOOL_NAME);
 			expect(dict.formulateFollowup).toContain(FINISH_TASK_TOOL_NAME);
+			expect(dict.completionInstruction).toContain(FINISH_TASK_TOOL_NAME);
+			expect(dict.completionInstruction).toContain("summary");
 
-			// Initial Critic clarity guidance must appear in both initial review and initial formulation,
+			// Initial Critic clarity & completion guidance must appear in both initial review and initial formulation,
 			// and must not be repeated in subsequent-turn formulateFollowup
 			expect(dict.criticTask).toContain(dict.clarityInstruction);
 			expect(dict.formulateTask).toContain(dict.clarityInstruction);
 			expect(dict.formulateFollowup).not.toContain(dict.clarityInstruction);
+
+			expect(dict.criticTask).toContain(dict.completionInstruction);
+			expect(dict.formulateTask).toContain(dict.completionInstruction);
+			expect(dict.formulateFollowup).not.toContain(dict.completionInstruction);
 
 			// Cross-language templates must contain the {{language}} placeholder
 			expect(dict.actorFacingLanguageTemplate).toContain("{{language}}");
@@ -66,6 +72,9 @@ describe("i18n locale resolution and dictionary completeness", () => {
 
 		expect(LOCALE_DICTIONARIES.en.clarityInstruction).toBe(
 			"Keep it clear, but simplify as possible.",
+		);
+		expect(LOCALE_DICTIONARIES.en.completionInstruction).toBe(
+			"When the task is finished, call finish_task with a short completion message in summary.",
 		);
 	});
 
@@ -117,8 +126,12 @@ describe("i18n locale resolution and dictionary completeness", () => {
 
 		const withOverride = resolveLocalizedPrompts("es", "ru", {
 			taskHeader: "# Custom Override",
+			completionInstruction: "Custom finish_task summary note.",
 		});
 		expect(withOverride.taskHeader).toBe("# Custom Override");
+		expect(withOverride.completionInstruction).toBe("Custom finish_task summary note.");
+		expect(withOverride.criticTask).toContain("Custom finish_task summary note.");
+		expect(withOverride.formulateTask).toContain("Custom finish_task summary note.");
 		expect(withOverride.outputHeader).toBe(LOCALE_DICTIONARIES.ru.outputHeader);
 		expect(withOverride.critiqueHeader).toBe(LOCALE_DICTIONARIES.es.critiqueHeader);
 	});

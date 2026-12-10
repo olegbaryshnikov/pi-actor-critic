@@ -45,20 +45,36 @@ const ACTOR_INITIAL_OPTIONALS: ReadonlySet<"task" | "languageInstruction"> = new
 ]);
 
 const CRITIC_INITIAL_OPTIONALS: ReadonlySet<
-	"task" | "clarifications" | "output" | "clarityInstruction" | "languageInstruction"
-> = new Set(["clarifications", "clarityInstruction", "languageInstruction"]);
+	| "task"
+	| "clarifications"
+	| "output"
+	| "clarityInstruction"
+	| "completionInstruction"
+	| "languageInstruction"
+> = new Set([
+	"clarifications",
+	"clarityInstruction",
+	"completionInstruction",
+	"languageInstruction",
+]);
 
 const CRITIC_REVIEW_OPTIONALS: ReadonlySet<"clarifications" | "output"> = new Set([
 	"clarifications",
 ]);
 
 const FORMULATE_INITIAL_OPTIONALS: ReadonlySet<
-	"task" | "query" | "clarityInstruction" | "languageInstruction"
-> = new Set(["clarityInstruction", "languageInstruction"]);
+	"task" | "query" | "clarityInstruction" | "completionInstruction" | "languageInstruction"
+> = new Set(["clarityInstruction", "completionInstruction", "languageInstruction"]);
 
 const FORMULATE_INITIAL_EMPTY_QUERY_OPTIONALS: ReadonlySet<
-	"task" | "query" | "clarityInstruction" | "languageInstruction"
-> = new Set(["task", "query", "clarityInstruction", "languageInstruction"]);
+	"task" | "query" | "clarityInstruction" | "completionInstruction" | "languageInstruction"
+> = new Set([
+	"task",
+	"query",
+	"clarityInstruction",
+	"completionInstruction",
+	"languageInstruction",
+]);
 
 const FORMULATE_FOLLOWUP_EMPTY_QUERY_OPTIONALS: ReadonlySet<"task" | "query"> = new Set([
 	"task",
@@ -303,6 +319,7 @@ export function buildCriticReviewPrompt(input: BuildCriticReviewPromptInput): Cr
 				clarifications: formattedClarifications,
 				output: input.squashedOutput,
 				clarityInstruction: effectivePrompts.clarityInstruction,
+				completionInstruction: effectivePrompts.completionInstruction,
 				languageInstruction,
 			},
 			"prompts.criticInitialReview",
@@ -355,6 +372,7 @@ export function buildCriticFormulatePrompt(
 				task: queryValue,
 				query: queryValue,
 				clarityInstruction: effectivePrompts.clarityInstruction,
+				completionInstruction: effectivePrompts.completionInstruction,
 				languageInstruction,
 			},
 			"prompts.formulateInitial",
@@ -386,4 +404,18 @@ export function formatCritiqueMessage(prompts: ActorCriticPromptsConfig, followU
 		{ followup: followUp },
 		"prompts.critique",
 	);
+}
+
+/**
+ * Resolve the user-facing completion message from `finish_task.summary`,
+ * falling back to the localized `prompts.taskFinishedNote` when `summary` is absent or blank.
+ */
+export function resolveCompletionMessage(
+	prompts: ActorCriticPromptsConfig,
+	summary: string | undefined,
+): string {
+	if (summary !== undefined && hasNonWhitespace(summary)) {
+		return summary;
+	}
+	return prompts.taskFinishedNote;
 }

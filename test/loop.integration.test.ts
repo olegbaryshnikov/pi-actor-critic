@@ -21,13 +21,22 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+	COMPLETION_ENTRY_TYPE,
 	CONFIG_FILE_NAME,
 	CRITIQUE_MESSAGE_TYPE,
+	type CompletionEntryData,
 	FINISH_TASK_TOOL_NAME,
 	type PartialActorCriticConfig,
 	STATE_ENTRY_TYPE,
 	createActorCriticExtension,
 } from "../src/index.ts";
+
+function getCompletionMessages(session: AgentSession): string[] {
+	return session.sessionManager
+		.getEntries()
+		.filter((entry) => entry.type === "custom" && entry.customType === COMPLETION_ENTRY_TYPE)
+		.map((entry) => (entry.type === "custom" ? (entry.data as CompletionEntryData).message : ""));
+}
 
 function getMessageText(message: Message): string {
 	if (typeof message.content === "string") {
@@ -538,6 +547,8 @@ describe("pi-actor-critic end-to-end integration", () => {
 			(m) => m.role === "custom" && m.customType === CRITIQUE_MESSAGE_TYPE,
 		);
 		expect(critiques.length).toBe(1);
+		// Reaching maxIterations must NOT emit a completion entry
+		expect(getCompletionMessages(harness.session)).toEqual([]);
 
 		// Disabling via /actor-critic off skips Critic completely on subsequent prompts
 		await harness.session.prompt("/actor-critic off");
@@ -924,8 +935,9 @@ export default function (pi: ExtensionAPI): void {
 
 		await harness.session.prompt("Implement feature.");
 
-		// Actor must NOT receive a second turn or a bogus "Inspecting workspace..." follow-up
+		// Actor must NOT receive a second turn or a bogus "Inspecting workspace..." follow-up, nor a completion entry
 		expect(actorCalls).toBe(1);
+		expect(getCompletionMessages(harness.session)).toEqual([]);
 
 		const stateEntries = harness.session.sessionManager
 			.getEntries()
@@ -955,7 +967,8 @@ export default function (pi: ExtensionAPI): void {
 		await formulateHarness.session.prompt("Formulate something.");
 
 		expect(formulateActorCalls).toBe(0);
-		// Must NOT emit a fake "Task finished." critique message
+		// Must NOT emit a fake completion entry or critique message
+		expect(getCompletionMessages(formulateHarness.session)).toEqual([]);
 		expect(
 			formulateHarness.session.messages.some(
 				(m) => m.role === "custom" && m.customType === CRITIQUE_MESSAGE_TYPE,
@@ -1066,6 +1079,7 @@ export default function (pi: ExtensionAPI): void {
 			await harness.session.prompt("Implement task ONE");
 			expect(actorTurns).toHaveLength(1);
 			expect(criticTurns).toHaveLength(0);
+			expect(getCompletionMessages(harness.session)).toEqual([]);
 
 			const statesAfterTask1 = harness.session.sessionManager
 				.getEntries()
@@ -1165,7 +1179,8 @@ export default function (pi: ExtensionAPI): void {
 			await harness.session.prompt("Formulate query ONE");
 			expect(actorTurns).toHaveLength(0);
 			expect(criticTurns).toHaveLength(0);
-			// Must NOT emit a fake completion message
+			// Must NOT emit a fake completion entry or critique message
+			expect(getCompletionMessages(harness.session)).toEqual([]);
 			expect(
 				harness.session.messages.some(
 					(m) => m.role === "custom" && m.customType === CRITIQUE_MESSAGE_TYPE,
@@ -1341,6 +1356,8 @@ export default function (pi: ExtensionAPI): void {
 		);
 		expect(reviewRun.stdout).not.toContain("Critic concluded task");
 		expect(reviewRun.stdout).not.toContain("Task finished");
+		expect(reviewRun.stderr).not.toContain("[Critic]");
+		expect(reviewRun.stderr).not.toContain("Task finished");
 
 		// 2. formulateTaskWithCritic mode in `pi -p`: Critic fails before Actor -> stdout stays empty (never claims completion) and stderr visibly reports failure
 		const formulateRun = spawnSync(
@@ -1360,6 +1377,8 @@ export default function (pi: ExtensionAPI): void {
 			'[actor-critic] Critic model "missing-provider/nonexistent-model" could not be resolved',
 		);
 		expect(formulateRun.stdout).not.toContain("Task finished");
+		expect(formulateRun.stderr).not.toContain("[Critic]");
+		expect(formulateRun.stderr).not.toContain("Task finished");
 	});
 
 	it("runs end-to-end with inline and UTF-8 file templates, custom language/clarity instructions, first-dialog-only setup, and verbatim template-like user content", async () => {
@@ -1486,5 +1505,333 @@ export default function (pi: ExtensionAPI): void {
 		expect(criticPrompts[2]?.[2]).toBe(
 			"<user-note>\nAdd export for `{{clarifications}}`\n</user-note>\n\n<subsequent-output>\nSecond task complete.\n</subsequent-output>",
 		);
+	});
+
+	it("delivers finish_task summary (or localized fallback) in interactive TUI mode for both review and initial formulation without substituting inspection commentary, duplicating notifications, or polluting Actor LLM context", async () => {
+		const cwd = makeTempDir("pi-ac-tui-complete-");
+		writeFileSync(join(cwd, "status.txt"), "ready\n", "utf-8");
+
+		// 1. Standard review completion in interactive TUI mode (`mode: "tui"`)
+		const reviewHarness = await createHarness({
+			cwd,
+			config: {
+				actorLanguage: "de",
+				criticLanguage: "ru",
+			},
+		});
+
+		const tuiNotifications: Array<{ message: string; level?: string | undefined }> = [];
+		const mockTheme = {
+			fg: (_color: string, text: string) => text,
+			bg: (_color: string, text: string) => text,
+		};
+		await reviewHarness.session.bindExtensions({
+			mode: "tui",
+			uiContext: {
+				notify: (message: string, type?: "info" | "warning" | "error") => {
+					tuiNotifications.push({ message, level: type });
+				},
+				setStatus: () => {},
+				setWorkingMessage: () => {},
+				theme: mockTheme,
+			} as never,
+		});
+
+		const appendedCompletionEntries: Array<{ id: string; customType: string; data?: unknown }> = [];
+		reviewHarness.session.subscribe((event) => {
+			if (
+				event.type === "entry_appended" &&
+				event.entry.type === "custom" &&
+				event.entry.customType === COMPLETION_ENTRY_TYPE
+			) {
+				appendedCompletionEntries.push(event.entry);
+			}
+		});
+
+		const actorPromptsSeen: string[][] = [];
+		reviewHarness.actorFaux.setResponses([
+			(ctx) => {
+				actorPromptsSeen.push(getUserMessages(ctx));
+				return fauxAssistantMessage("Erster Schritt erledigt.");
+			},
+			(ctx) => {
+				actorPromptsSeen.push(getUserMessages(ctx));
+				return fauxAssistantMessage("Zweiter Schritt erledigt.");
+			},
+		]);
+
+		reviewHarness.criticFaux.setResponses([
+			// Task 1: Critic inspects file WITH commentary, then calls finish_task WITH explicit summary (no assistant text after tool call)
+			() =>
+				fauxAssistantMessage([
+					fauxText("Сначала проверю status.txt перед решением..."),
+					fauxToolCall("read", { path: "status.txt" }),
+				]),
+			() =>
+				fauxAssistantMessage([
+					fauxToolCall(FINISH_TASK_TOOL_NAME, {
+						summary: "Alle Prüfungen bestanden.",
+					}),
+				]),
+			// Task 2 in same session: Critic inspects file WITH commentary, then calls finish_task WITHOUT summary -> localized fallback!
+			() =>
+				fauxAssistantMessage([
+					fauxText("Inspecting status.txt again..."),
+					fauxToolCall("read", { path: "status.txt" }),
+				]),
+			() => fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "   " })]),
+		]);
+
+		await reviewHarness.session.prompt("Prüfe Aufgabe 1");
+
+		// Exactly one completion entry emitted; TUI mode renders via EntryRenderer without duplicate ui.notify
+		expect(appendedCompletionEntries).toHaveLength(1);
+		expect(getCompletionMessages(reviewHarness.session)).toEqual(["Alle Prüfungen bestanden."]);
+		expect(tuiNotifications).toEqual([]);
+
+		// Verify registered EntryRenderer renders `[Critic]` + summary and NEVER earlier inspection commentary
+		const entryRenderer =
+			reviewHarness.session.extensionRunner.getEntryRenderer(COMPLETION_ENTRY_TYPE);
+		expect(entryRenderer).toBeDefined();
+		const renderedComponent = entryRenderer?.(
+			appendedCompletionEntries[0] as never,
+			{ expanded: false, keyText: (k) => k, keyHint: (k, d) => `${k}:${d}` },
+			mockTheme as never,
+		);
+		expect(renderedComponent).toBeDefined();
+		const renderedText = renderedComponent?.render(80).join("\n") ?? "";
+		expect(renderedText).toContain("[Critic]");
+		expect(renderedText).toContain("Alle Prüfungen bestanden.");
+		expect(renderedText).not.toContain("Сначала проверю status.txt");
+
+		// Task 2 in the SAME session: verify Actor LLM context was NOT polluted by Task 1's completion message,
+		// and blank summary falls back to localized German taskFinishedNote ("Aufgabe abgeschlossen."), NOT inspection commentary!
+		await reviewHarness.session.prompt("Prüfe Aufgabe 2");
+		expect(actorPromptsSeen[1]).toEqual([
+			"Prüfe Aufgabe 1\n\nAntworte auf Deutsch.",
+			"Prüfe Aufgabe 2",
+		]);
+		expect(getCompletionMessages(reviewHarness.session)).toEqual([
+			"Alle Prüfungen bestanden.",
+			"Aufgabe abgeschlossen.",
+		]);
+
+		// 2. Immediate completion during initial task formulation (`formulateTaskWithCritic: true`) in interactive TUI mode
+		const formulateHarness = await createHarness({
+			cwd,
+			config: {
+				formulateTaskWithCritic: true,
+				criticLanguage: "ru",
+			},
+		});
+		const formulateTuiNotifications: string[] = [];
+		await formulateHarness.session.bindExtensions({
+			mode: "tui",
+			uiContext: {
+				notify: (message: string) => {
+					formulateTuiNotifications.push(message);
+				},
+				setStatus: () => {},
+				setWorkingMessage: () => {},
+				theme: mockTheme,
+			} as never,
+		});
+
+		let formulateActorCalls = 0;
+		const formulateCriticPrompts: string[][] = [];
+		formulateHarness.actorFaux.setResponses([
+			() => {
+				formulateActorCalls += 1;
+				return fauxAssistantMessage("Actor executed task 2.");
+			},
+		]);
+		formulateHarness.criticFaux.setResponses([
+			// Query 1: Critic inspects status.txt with commentary and immediately concludes with explicit summary
+			(ctx) => {
+				formulateCriticPrompts.push(getUserMessages(ctx));
+				return fauxAssistantMessage([
+					fauxText("Проверяю файлы перед постановкой задачи..."),
+					fauxToolCall("read", { path: "status.txt" }),
+				]);
+			},
+			() =>
+				fauxAssistantMessage([
+					fauxToolCall(FINISH_TASK_TOOL_NAME, {
+						summary: "Ничего менять не требуется: status.txt уже готов.",
+					}),
+				]),
+			// Query 2 in same session: Critic formulates task (subsequent turn -> no repeated initial instructions), then finishes without summary
+			(ctx) => {
+				formulateCriticPrompts.push(getUserMessages(ctx));
+				return fauxAssistantMessage("Update status.txt.");
+			},
+			() => fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, {})]),
+		]);
+
+		await formulateHarness.session.prompt("Нужно ли менять status.txt?");
+		expect(formulateActorCalls).toBe(0);
+		expect(formulateTuiNotifications).toEqual([]);
+		expect(getCompletionMessages(formulateHarness.session)).toEqual([
+			"Ничего менять не требуется: status.txt уже готов.",
+		]);
+		// Initial formulation included localized completion instruction
+		expect(formulateCriticPrompts[0]?.[0]).toContain("summary");
+
+		// Query 2 in same session: subsequent formulation does NOT repeat initial completion instruction, and missing summary uses Russian fallback
+		await formulateHarness.session.prompt("Обнови status.txt");
+		expect(formulateActorCalls).toBe(1);
+		expect(formulateCriticPrompts[1]?.[1]).not.toContain("коротк");
+		expect(getCompletionMessages(formulateHarness.session)).toEqual([
+			"Ничего менять не требуется: status.txt уже готов.",
+			"Задача завершена.",
+		]);
+	});
+
+	it("delivers finish_task summary and localized fallback in real pi -p print mode across both standard review and initial task formulation", () => {
+		const extensionPath = resolve(import.meta.dirname, "../src/index.ts");
+		const piCliJs = resolve(
+			import.meta.dirname,
+			"../node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+		);
+		const nodeBinDir = dirname(process.execPath);
+		const workDir = makeTempDir("pi-ac-print-complete-");
+		const agentDir = makeTempDir("pi-ac-print-complete-agent-");
+		writeFileSync(join(workDir, "info.txt"), "ok\n", "utf-8");
+
+		const mockProviderExt = join(agentDir, "mock-provider.ts");
+		writeFileSync(
+			mockProviderExt,
+			`
+import { fauxProvider, fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+export default function (pi: ExtensionAPI): void {
+	const actor = fauxProvider({
+		provider: "faux-print-complete",
+		models: [{ id: "actor-v1", name: "Print Actor" }],
+	});
+	actor.setResponses([fauxAssistantMessage("Actor print output.")]);
+	pi.registerProvider(actor.provider);
+
+	const criticSummary = fauxProvider({
+		provider: "faux-critic-summary",
+		models: [{ id: "critic-v1", name: "Critic With Summary" }],
+	});
+	criticSummary.setResponses([
+		fauxAssistantMessage([
+			fauxText("Earlier inspection commentary that must not become summary."),
+			fauxToolCall("read", { path: "info.txt" }),
+		]),
+		fauxAssistantMessage([
+			fauxToolCall("finish_task", { summary: "Print completion summary delivered." }),
+		]),
+	]);
+	pi.registerProvider(criticSummary.provider);
+
+	const criticFallback = fauxProvider({
+		provider: "faux-critic-fallback",
+		models: [{ id: "critic-v1", name: "Critic Without Summary" }],
+	});
+	criticFallback.setResponses([
+		fauxAssistantMessage([
+			fauxText("Inspection note before empty finish_task."),
+			fauxToolCall("read", { path: "info.txt" }),
+		]),
+		fauxAssistantMessage([fauxToolCall("finish_task", {})]),
+	]);
+	pi.registerProvider(criticFallback.provider);
+}
+`,
+			"utf-8",
+		);
+
+		const baseArgs = [
+			piCliJs,
+			"-p",
+			"--no-session",
+			"--no-extensions",
+			"--no-skills",
+			"--no-prompt-templates",
+			"--no-themes",
+			"--no-context-files",
+			"--agent-dir",
+			agentDir,
+			"-e",
+			mockProviderExt,
+			"-e",
+			extensionPath,
+			"--model",
+			"faux-print-complete/actor-v1",
+		];
+
+		const env = {
+			...process.env,
+			PATH: `${nodeBinDir}:${process.env["PATH"] ?? ""}`,
+			PI_OFFLINE: "1",
+		};
+
+		// 1. Standard review completion in `pi -p`: Actor stdout is preserved AND Critic summary is delivered once on stderr
+		const reviewRun = spawnSync(
+			process.execPath,
+			[...baseArgs, "--critic-model", "faux-critic-summary/critic-v1", "Verify info.txt"],
+			{
+				cwd: workDir,
+				encoding: "utf-8",
+				env,
+				timeout: 20_000,
+			},
+		);
+		expect(reviewRun.status).toBe(0);
+		expect(reviewRun.stdout.trim()).toBe("Actor print output.");
+		expect(reviewRun.stderr.trim()).toBe("[Critic] Print completion summary delivered.");
+		expect(reviewRun.stderr).not.toContain("Earlier inspection commentary");
+
+		// 2. Immediate initial task-formulation completion in `pi -p` (`--formulate-task`): Actor skipped, Critic summary delivered once on stderr
+		const formulateRun = spawnSync(
+			process.execPath,
+			[
+				...baseArgs,
+				"--critic-model",
+				"faux-critic-summary/critic-v1",
+				"--formulate-task",
+				"--",
+				"Check whether info.txt needs changes",
+			],
+			{
+				cwd: workDir,
+				encoding: "utf-8",
+				env,
+				timeout: 20_000,
+			},
+		);
+		expect(formulateRun.status).toBe(0);
+		expect(formulateRun.stdout.trim()).toBe("");
+		expect(formulateRun.stderr.trim()).toBe("[Critic] Print completion summary delivered.");
+		expect(formulateRun.stderr).not.toContain("Earlier inspection commentary");
+
+		// 3. Missing-summary fallback in `pi -p` with `--critic-language ru`: localized taskFinishedNote delivered once without inspection commentary
+		const fallbackRun = spawnSync(
+			process.execPath,
+			[
+				...baseArgs,
+				"--critic-model",
+				"faux-critic-fallback/critic-v1",
+				"--critic-language",
+				"ru",
+				"--formulate-task",
+				"--",
+				"Check fallback note",
+			],
+			{
+				cwd: workDir,
+				encoding: "utf-8",
+				env,
+				timeout: 20_000,
+			},
+		);
+		expect(fallbackRun.status).toBe(0);
+		expect(fallbackRun.stdout.trim()).toBe("");
+		expect(fallbackRun.stderr.trim()).toBe("[Critic] Задача завершена.");
+		expect(fallbackRun.stderr).not.toContain("Inspection note before empty finish_task");
 	});
 });

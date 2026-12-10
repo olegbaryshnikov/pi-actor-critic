@@ -34,6 +34,7 @@ export interface LocalePromptsSubset {
 	readonly clarification: string;
 	readonly critique: string;
 	readonly clarityInstruction: string;
+	readonly completionInstruction: string;
 	readonly actorLanguageInstruction: string | undefined;
 	readonly criticLanguageInstruction: string | undefined;
 	readonly criticRespondInLanguage: string;
@@ -53,6 +54,7 @@ export interface LocalePromptsSubset {
 export interface LocaleMessages {
 	readonly languageLabel: string;
 	readonly clarityInstruction: string;
+	readonly completionInstruction: string;
 	readonly taskHeader: string;
 	readonly outputHeader: string;
 	readonly clarificationHeader: string;
@@ -80,41 +82,60 @@ const CLARITY_KO = "명확하게 작성하되 가능한 한 단순하게 유지�
 const CLARITY_AR = "اجعل كلامك واضحًا، ولكن بسّطه قدر الإمكان.";
 const CLARITY_HI = "इसे स्पष्ट रखें, लेकिन जितना संभव हो उतना सरल रखें।";
 
+const COMPLETION_EN = `When the task is finished, call ${FINISH_TASK_TOOL_NAME} with a short completion message in summary.`;
+const COMPLETION_RU = `Когда задача завершена, вызови ${FINISH_TASK_TOOL_NAME} с коротким сообщением о завершении в summary.`;
+const COMPLETION_ZH_CN = `当任务完成时，调用 ${FINISH_TASK_TOOL_NAME} 并在 summary 中提供简短的完成消息。`;
+const COMPLETION_ES = `Cuando la tarea esté terminada, llama a ${FINISH_TASK_TOOL_NAME} con un mensaje breve de finalización en summary.`;
+const COMPLETION_PT = `Quando a tarefa estiver concluída, chame ${FINISH_TASK_TOOL_NAME} com uma mensagem curta de conclusão em summary.`;
+const COMPLETION_FR = `Lorsque la tâche est terminée, appelle ${FINISH_TASK_TOOL_NAME} avec un court message de fin dans summary.`;
+const COMPLETION_DE = `Wenn die Aufgabe abgeschlossen ist, rufe ${FINISH_TASK_TOOL_NAME} mit einer kurzen Abschlussnachricht in summary auf.`;
+const COMPLETION_JA = `タスクが完了したら、summary に短い完了メッセージを添えて ${FINISH_TASK_TOOL_NAME} を呼び出してください。`;
+const COMPLETION_KO = `작업이 완료되면 summary에 짧은 완료 메시지를 담아 ${FINISH_TASK_TOOL_NAME}를 호출하세요.`;
+const COMPLETION_AR = `عند اكتمال المهمة، استدعِ ${FINISH_TASK_TOOL_NAME} مع رسالة إكمال قصيرة في summary.`;
+const COMPLETION_HI = `जब कार्य पूरा हो जाए, तो summary में एक संक्षिप्त समापन संदेश के साथ ${FINISH_TASK_TOOL_NAME} कॉल करें।`;
+
 const CRITIC_TASK_TEMPLATES: Readonly<Record<SupportedLocale, string>> = {
-	en: `You are in the same working dir. Verify implementation correctness and write a follow-up, or call ${FINISH_TASK_TOOL_NAME} when the task is finished. {{clarityInstruction}}`,
-	ru: `Ты в той же рабочей директории. Проверь корректность реализации и напиши следующее сообщение, или вызови ${FINISH_TASK_TOOL_NAME}, когда задача завершена. {{clarityInstruction}}`,
-	"zh-CN": `你在同一个工作目录中。验证实现的正确性并编写后续提示，或在任务完成时调用 ${FINISH_TASK_TOOL_NAME}。{{clarityInstruction}}`,
-	es: `Estás en el mismo directorio de trabajo. Verifica la corrección de la implementación y escribe un mensaje de seguimiento, o llama a ${FINISH_TASK_TOOL_NAME} cuando la tarea esté terminada. {{clarityInstruction}}`,
-	pt: `Você está no mesmo diretório de trabalho. Verifique a correção da implementação e escreva uma mensagem de acompanhamento, ou chame ${FINISH_TASK_TOOL_NAME} quando a tarefa estiver concluída. {{clarityInstruction}}`,
-	fr: `Tu es dans le même répertoire de travail. Vérifie l'exactitude de l'implémentation et rédige un message de suivi, ou appelle ${FINISH_TASK_TOOL_NAME} lorsque la tâche est terminée. {{clarityInstruction}}`,
-	de: `Du befindest dich im selben Arbeitsverzeichnis. Überprüfe die Korrektheit der Implementierung und schreibe eine Folgeanweisung, oder rufe ${FINISH_TASK_TOOL_NAME} auf, wenn die Aufgabe abgeschlossen ist. {{clarityInstruction}}`,
-	ja: `同じ作業ディレクトリにいます。実装の正確性を確認してフォローアップを書くか、タスクが完了していれば ${FINISH_TASK_TOOL_NAME} を呼び出してください。{{clarityInstruction}}`,
-	ko: `같은 작업 디렉터리에 있습니다. 구현의 정확성을 검증하고 후속 메시지를 작성하거나, 작업이 완료되었으면 ${FINISH_TASK_TOOL_NAME}를 호출하세요. {{clarityInstruction}}`,
-	ar: `أنت في نفس مجلد العمل. تحقق من صحة التنفيذ واكتب رسالة متابعة، أو استدعِ ${FINISH_TASK_TOOL_NAME} عند اكتمال المهمة. {{clarityInstruction}}`,
-	hi: `आप उसी कार्यशील निर्देशिका में हैं। कार्यान्वयन की शुद्धता सत्यापित करें और फ़ॉलो-अप लिखें, या कार्य पूरा होने पर ${FINISH_TASK_TOOL_NAME} कॉल करें। {{clarityInstruction}}`,
+	en: `You are in the same working dir. Verify implementation correctness and write a follow-up, or call ${FINISH_TASK_TOOL_NAME} when the task is finished. {{clarityInstruction}} {{completionInstruction}}`,
+	ru: `Ты в той же рабочей директории. Проверь корректность реализации и напиши следующее сообщение, или вызови ${FINISH_TASK_TOOL_NAME}, когда задача завершена. {{clarityInstruction}} {{completionInstruction}}`,
+	"zh-CN": `你在同一个工作目录中。验证实现的正确性并编写后续提示，或在任务完成时调用 ${FINISH_TASK_TOOL_NAME}。{{clarityInstruction}}{{completionInstruction}}`,
+	es: `Estás en el mismo directorio de trabajo. Verifica la corrección de la implementación y escribe un mensaje de seguimiento, o llama a ${FINISH_TASK_TOOL_NAME} cuando la tarea esté terminada. {{clarityInstruction}} {{completionInstruction}}`,
+	pt: `Você está no mesmo diretório de trabalho. Verifique a correção da implementação e escreva uma mensagem de acompanhamento, ou chame ${FINISH_TASK_TOOL_NAME} quando a tarefa estiver concluída. {{clarityInstruction}} {{completionInstruction}}`,
+	fr: `Tu es dans le même répertoire de travail. Vérifie l'exactitude de l'implémentation et rédige un message de suivi, ou appelle ${FINISH_TASK_TOOL_NAME} lorsque la tâche est terminée. {{clarityInstruction}} {{completionInstruction}}`,
+	de: `Du befindest dich im selben Arbeitsverzeichnis. Überprüfe die Korrektheit der Implementierung und schreibe eine Folgeanweisung, oder rufe ${FINISH_TASK_TOOL_NAME} auf, wenn die Aufgabe abgeschlossen ist. {{clarityInstruction}} {{completionInstruction}}`,
+	ja: `同じ作業ディレクトリにいます。実装の正確性を確認してフォローアップを書くか、タスクが完了していれば ${FINISH_TASK_TOOL_NAME} を呼び出してください。{{clarityInstruction}}{{completionInstruction}}`,
+	ko: `같은 작업 디렉터리에 있습니다. 구현의 정확성을 검증하고 후속 메시지를 작성하거나, 작업이 완료되었으면 ${FINISH_TASK_TOOL_NAME}를 호출하세요. {{clarityInstruction}} {{completionInstruction}}`,
+	ar: `أنت في نفس مجلد العمل. تحقق من صحة التنفيذ واكتب رسالة متابعة، أو استدعِ ${FINISH_TASK_TOOL_NAME} عند اكتمال المهمة. {{clarityInstruction}} {{completionInstruction}}`,
+	hi: `आप उसी कार्यशील निर्देशिका में हैं। कार्यान्वयन की शुद्धता सत्यापित करें और फ़ॉलो-अप लिखें, या कार्य पूरा होने पर ${FINISH_TASK_TOOL_NAME} कॉल करें। {{clarityInstruction}} {{completionInstruction}}`,
 };
 
 const FORMULATE_TASK_TEMPLATES: Readonly<Record<SupportedLocale, string>> = {
-	en: `You are in the same working dir. Formulate the task for the other coding agent from this query (afterwards verify its output and write follow-ups or call ${FINISH_TASK_TOOL_NAME}), or call ${FINISH_TASK_TOOL_NAME} if nothing needs to be done. {{clarityInstruction}}`,
-	ru: `Ты в той же рабочей директории. Сформулируй задачу для другого агента по этому запросу (затем проверяй его вывод и пиши следующие сообщения или вызови ${FINISH_TASK_TOOL_NAME}), или вызови ${FINISH_TASK_TOOL_NAME}, если ничего делать не нужно. {{clarityInstruction}}`,
-	"zh-CN": `你在同一个工作目录中。根据此请求为另一个编码代理制定任务（之后验证其输出并编写后续提示或调用 ${FINISH_TASK_TOOL_NAME}），如果无需执行任何操作则调用 ${FINISH_TASK_TOOL_NAME}。{{clarityInstruction}}`,
-	es: `Estás en el mismo directorio de trabajo. Formula la tarea para el otro agente de programación a partir de esta consulta (después verifica su salida y escribe seguimientos o llama a ${FINISH_TASK_TOOL_NAME}), o llama a ${FINISH_TASK_TOOL_NAME} si no hay nada que hacer. {{clarityInstruction}}`,
-	pt: `Você está no mesmo diretório de trabalho. Formule a tarefa para o outro agente de programação a partir desta consulta (depois verifique sua saída e escreva acompanhamentos ou chame ${FINISH_TASK_TOOL_NAME}), ou chame ${FINISH_TASK_TOOL_NAME} se nada precisar ser feito. {{clarityInstruction}}`,
-	fr: `Tu es dans le même répertoire de travail. Formule la tâche pour l'autre agent de codage à partir de cette requête (puis vérifie sa sortie et rédige des suivis ou appelle ${FINISH_TASK_TOOL_NAME}), ou appelle ${FINISH_TASK_TOOL_NAME} s'il n'y a rien à faire. {{clarityInstruction}}`,
-	de: `Du befindest dich im selben Arbeitsverzeichnis. Formuliere aus dieser Anfrage die Aufgabe für den anderen Coding-Agenten (überprüfe danach dessen Ausgabe und schreibe Folgeanweisungen oder rufe ${FINISH_TASK_TOOL_NAME} auf), oder rufe ${FINISH_TASK_TOOL_NAME} auf, falls nichts zu tun ist. {{clarityInstruction}}`,
-	ja: `同じ作業ディレクトリにいます。このクエリから別のコーディングエージェント向けのタスクを作成してください（その後、出力を確認してフォローアップを書くか ${FINISH_TASK_TOOL_NAME} を呼び出してください）。何もする必要がなければ ${FINISH_TASK_TOOL_NAME} を呼び出してください。{{clarityInstruction}}`,
-	ko: `같은 작업 디렉터리에 있습니다. 이 요청을 바탕으로 다른 코딩 에이전트에게 줄 작업을 구체화하세요(이후 출력을 검증하고 후속 메시지를 작성하거나 ${FINISH_TASK_TOOL_NAME}를 호출하세요). 할 작업이 없다면 ${FINISH_TASK_TOOL_NAME}를 호출하세요. {{clarityInstruction}}`,
-	ar: `أنت في نفس مجلد العمل. صُغ المهمة لوكيل البرمجة الآخر بناءً على هذا الطلب (ثم تحقق من مخرجاته واكتب رسائل متابعة أو استدعِ ${FINISH_TASK_TOOL_NAME})، أو استدعِ ${FINISH_TASK_TOOL_NAME} إذا لم يكن هناك ما يلزم فعله. {{clarityInstruction}}`,
-	hi: `आप उसी कार्यशील निर्देशिका में हैं। इस प्रश्न से दूसरे कोडिंग एजेंट के लिए कार्य तैयार करें (इसके बाद उसके आउटपुट को सत्यापित करें और फ़ॉलो-अप लिखें या ${FINISH_TASK_TOOL_NAME} कॉल करें), या यदि कुछ करने की आवश्यकता नहीं है तो ${FINISH_TASK_TOOL_NAME} कॉल करें। {{clarityInstruction}}`,
+	en: `You are in the same working dir. Formulate the task for the other coding agent from this query (afterwards verify its output and write follow-ups or call ${FINISH_TASK_TOOL_NAME}), or call ${FINISH_TASK_TOOL_NAME} if nothing needs to be done. {{clarityInstruction}} {{completionInstruction}}`,
+	ru: `Ты в той же рабочей директории. Сформулируй задачу для другого агента по этому запросу (затем проверяй его вывод и пиши следующие сообщения или вызови ${FINISH_TASK_TOOL_NAME}), или вызови ${FINISH_TASK_TOOL_NAME}, если ничего делать не нужно. {{clarityInstruction}} {{completionInstruction}}`,
+	"zh-CN": `你在同一个工作目录中。根据此请求为另一个编码代理制定任务（之后验证其输出并编写后续提示或调用 ${FINISH_TASK_TOOL_NAME}），如果无需执行任何操作则调用 ${FINISH_TASK_TOOL_NAME}。{{clarityInstruction}}{{completionInstruction}}`,
+	es: `Estás en el mismo directorio de trabajo. Formula la tarea para el otro agente de programación a partir de esta consulta (después verifica su salida y escribe seguimientos o llama a ${FINISH_TASK_TOOL_NAME}), o llama a ${FINISH_TASK_TOOL_NAME} si no hay nada que hacer. {{clarityInstruction}} {{completionInstruction}}`,
+	pt: `Você está no mesmo diretório de trabalho. Formule a tarefa para o outro agente de programação a partir desta consulta (depois verifique sua saída e escreva acompanhamentos ou chame ${FINISH_TASK_TOOL_NAME}), ou chame ${FINISH_TASK_TOOL_NAME} se nada precisar ser feito. {{clarityInstruction}} {{completionInstruction}}`,
+	fr: `Tu es dans le même répertoire de travail. Formule la tâche pour l'autre agent de codage à partir de cette requête (puis vérifie sa sortie et rédige des suivis ou appelle ${FINISH_TASK_TOOL_NAME}), ou appelle ${FINISH_TASK_TOOL_NAME} s'il n'y a rien à faire. {{clarityInstruction}} {{completionInstruction}}`,
+	de: `Du befindest dich im selben Arbeitsverzeichnis. Formuliere aus dieser Anfrage die Aufgabe für den anderen Coding-Agenten (überprüfe danach dessen Ausgabe und schreibe Folgeanweisungen oder rufe ${FINISH_TASK_TOOL_NAME} auf), oder rufe ${FINISH_TASK_TOOL_NAME} auf, falls nichts zu tun ist. {{clarityInstruction}} {{completionInstruction}}`,
+	ja: `同じ作業ディレクトリにいます。このクエリから別のコーディングエージェント向けのタスクを作成してください（その後、出力を確認してフォローアップを書くか ${FINISH_TASK_TOOL_NAME} を呼び出してください）。何もする必要がなければ ${FINISH_TASK_TOOL_NAME} を呼び出してください。{{clarityInstruction}}{{completionInstruction}}`,
+	ko: `같은 작업 디렉터리에 있습니다. 이 요청을 바탕으로 다른 코딩 에이전트에게 줄 작업을 구체화하세요(이후 출력을 검증하고 후속 메시지를 작성하거나 ${FINISH_TASK_TOOL_NAME}를 호출하세요). 할 작업이 없다면 ${FINISH_TASK_TOOL_NAME}를 호출하세요. {{clarityInstruction}} {{completionInstruction}}`,
+	ar: `أنت في نفس مجلد العمل. صُغ المهمة لوكيل البرمجة الآخر بناءً على هذا الطلب (ثم تحقق من مخرجاته واكتب رسائل متابعة أو استدعِ ${FINISH_TASK_TOOL_NAME})، أو استدعِ ${FINISH_TASK_TOOL_NAME} إذا لم يكن هناك ما يلزم فعله. {{clarityInstruction}} {{completionInstruction}}`,
+	hi: `आप उसी कार्यशील निर्देशिका में हैं। इस प्रश्न से दूसरे कोडिंग एजेंट के लिए कार्य तैयार करें (इसके बाद उसके आउटपुट को सत्यापित करें और फ़ॉलो-अप लिखें या ${FINISH_TASK_TOOL_NAME} कॉल करें), या यदि कुछ करने की आवश्यकता नहीं है तो ${FINISH_TASK_TOOL_NAME} कॉल करें। {{clarityInstruction}} {{completionInstruction}}`,
 };
 
-const OPTIONAL_INSTRUCTION_SET: ReadonlySet<string> = new Set(["clarityInstruction"]);
+const OPTIONAL_INSTRUCTION_SET: ReadonlySet<string> = new Set([
+	"clarityInstruction",
+	"completionInstruction",
+]);
 
-function renderInitialClause(template: string, clarityInstruction: string): string {
+function renderInitialClause(
+	template: string,
+	clarityInstruction: string,
+	completionInstruction: string,
+): string {
 	return renderPromptTemplate(
 		template,
 		PROMPT_PLACEHOLDERS.criticTask,
-		{ clarityInstruction },
+		{ clarityInstruction, completionInstruction },
 		"template",
 		OPTIONAL_INSTRUCTION_SET,
 	);
@@ -124,12 +145,13 @@ export const LOCALE_DICTIONARIES: Readonly<Record<SupportedLocale, LocaleMessage
 	en: {
 		languageLabel: "English",
 		clarityInstruction: CLARITY_EN,
+		completionInstruction: COMPLETION_EN,
 		taskHeader: "# Task other agent is doing",
 		outputHeader: "# Its output",
 		clarificationHeader: "# User clarification",
-		criticTask: renderInitialClause(CRITIC_TASK_TEMPLATES.en, CLARITY_EN),
+		criticTask: renderInitialClause(CRITIC_TASK_TEMPLATES.en, CLARITY_EN, COMPLETION_EN),
 		userQueryHeader: "# User query",
-		formulateTask: renderInitialClause(FORMULATE_TASK_TEMPLATES.en, CLARITY_EN),
+		formulateTask: renderInitialClause(FORMULATE_TASK_TEMPLATES.en, CLARITY_EN, COMPLETION_EN),
 		formulateFollowup: `Formulate the task for the other coding agent from this query, or call ${FINISH_TASK_TOOL_NAME} if nothing needs to be done.`,
 		critiqueHeader: "# Agent critique",
 		emptyOutputPlaceholder: "(no assistant text output)",
@@ -142,12 +164,13 @@ export const LOCALE_DICTIONARIES: Readonly<Record<SupportedLocale, LocaleMessage
 	ru: {
 		languageLabel: "Русский (Russian)",
 		clarityInstruction: CLARITY_RU,
+		completionInstruction: COMPLETION_RU,
 		taskHeader: "# Задача другого агента",
 		outputHeader: "# Его вывод",
 		clarificationHeader: "# Уточнение пользователя",
-		criticTask: renderInitialClause(CRITIC_TASK_TEMPLATES.ru, CLARITY_RU),
+		criticTask: renderInitialClause(CRITIC_TASK_TEMPLATES.ru, CLARITY_RU, COMPLETION_RU),
 		userQueryHeader: "# Запрос пользователя",
-		formulateTask: renderInitialClause(FORMULATE_TASK_TEMPLATES.ru, CLARITY_RU),
+		formulateTask: renderInitialClause(FORMULATE_TASK_TEMPLATES.ru, CLARITY_RU, COMPLETION_RU),
 		formulateFollowup: `Сформулируй задачу для другого агента по этому запросу, или вызови ${FINISH_TASK_TOOL_NAME}, если ничего делать не нужно.`,
 		critiqueHeader: "# Критика агента",
 		emptyOutputPlaceholder: "(нет текстового вывода ассистента)",
@@ -161,12 +184,21 @@ export const LOCALE_DICTIONARIES: Readonly<Record<SupportedLocale, LocaleMessage
 	"zh-CN": {
 		languageLabel: "简体中文 (Simplified Chinese)",
 		clarityInstruction: CLARITY_ZH_CN,
+		completionInstruction: COMPLETION_ZH_CN,
 		taskHeader: "# 另一个代理正在执行的任务",
 		outputHeader: "# 其输出",
 		clarificationHeader: "# 用户补充说明",
-		criticTask: renderInitialClause(CRITIC_TASK_TEMPLATES["zh-CN"], CLARITY_ZH_CN),
+		criticTask: renderInitialClause(
+			CRITIC_TASK_TEMPLATES["zh-CN"],
+			CLARITY_ZH_CN,
+			COMPLETION_ZH_CN,
+		),
 		userQueryHeader: "# 用户请求",
-		formulateTask: renderInitialClause(FORMULATE_TASK_TEMPLATES["zh-CN"], CLARITY_ZH_CN),
+		formulateTask: renderInitialClause(
+			FORMULATE_TASK_TEMPLATES["zh-CN"],
+			CLARITY_ZH_CN,
+			COMPLETION_ZH_CN,
+		),
 		formulateFollowup: `根据此请求为另一个编码代理制定任务，如果无需执行任何操作则调用 ${FINISH_TASK_TOOL_NAME}。`,
 		critiqueHeader: "# 代理评审意见",
 		emptyOutputPlaceholder: "(无助手文本输出)",
@@ -179,12 +211,13 @@ export const LOCALE_DICTIONARIES: Readonly<Record<SupportedLocale, LocaleMessage
 	es: {
 		languageLabel: "Español (Spanish)",
 		clarityInstruction: CLARITY_ES,
+		completionInstruction: COMPLETION_ES,
 		taskHeader: "# Tarea que realiza el otro agente",
 		outputHeader: "# Su salida",
 		clarificationHeader: "# Aclaración del usuario",
-		criticTask: renderInitialClause(CRITIC_TASK_TEMPLATES.es, CLARITY_ES),
+		criticTask: renderInitialClause(CRITIC_TASK_TEMPLATES.es, CLARITY_ES, COMPLETION_ES),
 		userQueryHeader: "# Consulta del usuario",
-		formulateTask: renderInitialClause(FORMULATE_TASK_TEMPLATES.es, CLARITY_ES),
+		formulateTask: renderInitialClause(FORMULATE_TASK_TEMPLATES.es, CLARITY_ES, COMPLETION_ES),
 		formulateFollowup: `Formula la tarea para el otro agente de programación a partir de esta consulta, o llama a ${FINISH_TASK_TOOL_NAME} si no hay nada que hacer.`,
 		critiqueHeader: "# Crítica del agente",
 		emptyOutputPlaceholder: "(sin salida de texto del asistente)",
@@ -198,12 +231,13 @@ export const LOCALE_DICTIONARIES: Readonly<Record<SupportedLocale, LocaleMessage
 	pt: {
 		languageLabel: "Português (Portuguese)",
 		clarityInstruction: CLARITY_PT,
+		completionInstruction: COMPLETION_PT,
 		taskHeader: "# Tarefa que o outro agente está executando",
 		outputHeader: "# Sua saída",
 		clarificationHeader: "# Esclarecimento do usuário",
-		criticTask: renderInitialClause(CRITIC_TASK_TEMPLATES.pt, CLARITY_PT),
+		criticTask: renderInitialClause(CRITIC_TASK_TEMPLATES.pt, CLARITY_PT, COMPLETION_PT),
 		userQueryHeader: "# Consulta do usuário",
-		formulateTask: renderInitialClause(FORMULATE_TASK_TEMPLATES.pt, CLARITY_PT),
+		formulateTask: renderInitialClause(FORMULATE_TASK_TEMPLATES.pt, CLARITY_PT, COMPLETION_PT),
 		formulateFollowup: `Formule a tarefa para o outro agente de programação a partir desta consulta, ou chame ${FINISH_TASK_TOOL_NAME} se nada precisar ser feito.`,
 		critiqueHeader: "# Crítica do agente",
 		emptyOutputPlaceholder: "(sem saída de texto do assistente)",
@@ -217,12 +251,13 @@ export const LOCALE_DICTIONARIES: Readonly<Record<SupportedLocale, LocaleMessage
 	fr: {
 		languageLabel: "Français (French)",
 		clarityInstruction: CLARITY_FR,
+		completionInstruction: COMPLETION_FR,
 		taskHeader: "# Tâche effectuée par l'autre agent",
 		outputHeader: "# Sa sortie",
 		clarificationHeader: "# Précision de l'utilisateur",
-		criticTask: renderInitialClause(CRITIC_TASK_TEMPLATES.fr, CLARITY_FR),
+		criticTask: renderInitialClause(CRITIC_TASK_TEMPLATES.fr, CLARITY_FR, COMPLETION_FR),
 		userQueryHeader: "# Requête de l'utilisateur",
-		formulateTask: renderInitialClause(FORMULATE_TASK_TEMPLATES.fr, CLARITY_FR),
+		formulateTask: renderInitialClause(FORMULATE_TASK_TEMPLATES.fr, CLARITY_FR, COMPLETION_FR),
 		formulateFollowup: `Formule la tâche pour l'autre agent de codage à partir de cette requête, ou appelle ${FINISH_TASK_TOOL_NAME} s'il n'y a rien à faire.`,
 		critiqueHeader: "# Critique de l'agent",
 		emptyOutputPlaceholder: "(aucune sortie texte de l'assistant)",
@@ -236,12 +271,13 @@ export const LOCALE_DICTIONARIES: Readonly<Record<SupportedLocale, LocaleMessage
 	de: {
 		languageLabel: "Deutsch (German)",
 		clarityInstruction: CLARITY_DE,
+		completionInstruction: COMPLETION_DE,
 		taskHeader: "# Aufgabe des anderen Agenten",
 		outputHeader: "# Seine Ausgabe",
 		clarificationHeader: "# Klarstellung des Benutzers",
-		criticTask: renderInitialClause(CRITIC_TASK_TEMPLATES.de, CLARITY_DE),
+		criticTask: renderInitialClause(CRITIC_TASK_TEMPLATES.de, CLARITY_DE, COMPLETION_DE),
 		userQueryHeader: "# Benutzeranfrage",
-		formulateTask: renderInitialClause(FORMULATE_TASK_TEMPLATES.de, CLARITY_DE),
+		formulateTask: renderInitialClause(FORMULATE_TASK_TEMPLATES.de, CLARITY_DE, COMPLETION_DE),
 		formulateFollowup: `Formuliere aus dieser Anfrage die Aufgabe für den anderen Coding-Agenten, oder rufe ${FINISH_TASK_TOOL_NAME} auf, falls nichts zu tun ist.`,
 		critiqueHeader: "# Agenten-Kritik",
 		emptyOutputPlaceholder: "(keine Textausgabe des Assistenten)",
@@ -255,12 +291,13 @@ export const LOCALE_DICTIONARIES: Readonly<Record<SupportedLocale, LocaleMessage
 	ja: {
 		languageLabel: "日本語 (Japanese)",
 		clarityInstruction: CLARITY_JA,
+		completionInstruction: COMPLETION_JA,
 		taskHeader: "# 別のエージェントが実行中のタスク",
 		outputHeader: "# その出力",
 		clarificationHeader: "# ユーザーからの補足",
-		criticTask: renderInitialClause(CRITIC_TASK_TEMPLATES.ja, CLARITY_JA),
+		criticTask: renderInitialClause(CRITIC_TASK_TEMPLATES.ja, CLARITY_JA, COMPLETION_JA),
 		userQueryHeader: "# ユーザーのクエリ",
-		formulateTask: renderInitialClause(FORMULATE_TASK_TEMPLATES.ja, CLARITY_JA),
+		formulateTask: renderInitialClause(FORMULATE_TASK_TEMPLATES.ja, CLARITY_JA, COMPLETION_JA),
 		formulateFollowup: `このクエリから別のコーディングエージェント向けのタスクを作成するか、何もする必要がなければ ${FINISH_TASK_TOOL_NAME} を呼び出してください。`,
 		critiqueHeader: "# エージェントの批評",
 		emptyOutputPlaceholder: "(アシスタントのテキスト出力なし)",
@@ -274,12 +311,13 @@ export const LOCALE_DICTIONARIES: Readonly<Record<SupportedLocale, LocaleMessage
 	ko: {
 		languageLabel: "한국어 (Korean)",
 		clarityInstruction: CLARITY_KO,
+		completionInstruction: COMPLETION_KO,
 		taskHeader: "# 다른 에이전트가 수행 중인 작업",
 		outputHeader: "# 에이전트 출력",
 		clarificationHeader: "# 사용자 추가 설명",
-		criticTask: renderInitialClause(CRITIC_TASK_TEMPLATES.ko, CLARITY_KO),
+		criticTask: renderInitialClause(CRITIC_TASK_TEMPLATES.ko, CLARITY_KO, COMPLETION_KO),
 		userQueryHeader: "# 사용자 요청",
-		formulateTask: renderInitialClause(FORMULATE_TASK_TEMPLATES.ko, CLARITY_KO),
+		formulateTask: renderInitialClause(FORMULATE_TASK_TEMPLATES.ko, CLARITY_KO, COMPLETION_KO),
 		formulateFollowup: `이 요청을 바탕으로 다른 코딩 에이전트에게 줄 작업을 구체화하거나, 할 작업이 없다면 ${FINISH_TASK_TOOL_NAME}를 호출하세요.`,
 		critiqueHeader: "# 에이전트 비평",
 		emptyOutputPlaceholder: "(어시스턴트 텍스트 출력 없음)",
@@ -293,12 +331,13 @@ export const LOCALE_DICTIONARIES: Readonly<Record<SupportedLocale, LocaleMessage
 	ar: {
 		languageLabel: "العربية (Arabic)",
 		clarityInstruction: CLARITY_AR,
+		completionInstruction: COMPLETION_AR,
 		taskHeader: "# المهمة التي ينفذها الوكيل الآخر",
 		outputHeader: "# مخرجاته",
 		clarificationHeader: "# توضيح المستخدم",
-		criticTask: renderInitialClause(CRITIC_TASK_TEMPLATES.ar, CLARITY_AR),
+		criticTask: renderInitialClause(CRITIC_TASK_TEMPLATES.ar, CLARITY_AR, COMPLETION_AR),
 		userQueryHeader: "# طلب المستخدم",
-		formulateTask: renderInitialClause(FORMULATE_TASK_TEMPLATES.ar, CLARITY_AR),
+		formulateTask: renderInitialClause(FORMULATE_TASK_TEMPLATES.ar, CLARITY_AR, COMPLETION_AR),
 		formulateFollowup: `صُغ المهمة لوكيل البرمجة الآخر بناءً على هذا الطلب، أو استدعِ ${FINISH_TASK_TOOL_NAME} إذا لم يكن هناك ما يلزم فعله.`,
 		critiqueHeader: "# نقد الوكيل",
 		emptyOutputPlaceholder: "(لا توجد مخرجات نصية من المساعد)",
@@ -312,12 +351,13 @@ export const LOCALE_DICTIONARIES: Readonly<Record<SupportedLocale, LocaleMessage
 	hi: {
 		languageLabel: "हिन्दी (Hindi)",
 		clarityInstruction: CLARITY_HI,
+		completionInstruction: COMPLETION_HI,
 		taskHeader: "# दूसरे एजेंट द्वारा किया जा रहा कार्य",
 		outputHeader: "# उसका आउटपुट",
 		clarificationHeader: "# उपयोगकर्ता स्पष्टीकरण",
-		criticTask: renderInitialClause(CRITIC_TASK_TEMPLATES.hi, CLARITY_HI),
+		criticTask: renderInitialClause(CRITIC_TASK_TEMPLATES.hi, CLARITY_HI, COMPLETION_HI),
 		userQueryHeader: "# उपयोगकर्ता प्रश्न",
-		formulateTask: renderInitialClause(FORMULATE_TASK_TEMPLATES.hi, CLARITY_HI),
+		formulateTask: renderInitialClause(FORMULATE_TASK_TEMPLATES.hi, CLARITY_HI, COMPLETION_HI),
 		formulateFollowup: `इस प्रश्न से दूसरे कोडिंग एजेंट के लिए कार्य तैयार करें, या यदि कुछ करने की आवश्यकता नहीं है तो ${FINISH_TASK_TOOL_NAME} कॉल करें।`,
 		critiqueHeader: "# एजेंट समीक्षा",
 		emptyOutputPlaceholder: "(सहायक का कोई टेक्स्ट आउटपुट नहीं)",
@@ -508,6 +548,7 @@ export function resolveLocalizedPrompts(
 	const actorDict = getLocaleMessages(actorLanguage);
 
 	const clarityInstruction = validated.clarityInstruction ?? criticDict.clarityInstruction;
+	const completionInstruction = validated.completionInstruction ?? criticDict.completionInstruction;
 	const taskHeader = validated.taskHeader ?? criticDict.taskHeader;
 	const outputHeader = validated.outputHeader ?? criticDict.outputHeader;
 	const clarificationHeader = validated.clarificationHeader ?? criticDict.clarificationHeader;
@@ -520,10 +561,18 @@ export function resolveLocalizedPrompts(
 		getLocaleMessages(actorLanguage ?? criticLanguage).taskFinishedNote;
 
 	const criticTaskTemplate = validated.criticTask ?? CRITIC_TASK_TEMPLATES[criticLocale];
-	const criticTask = renderInitialClause(criticTaskTemplate, clarityInstruction);
+	const criticTask = renderInitialClause(
+		criticTaskTemplate,
+		clarityInstruction,
+		completionInstruction,
+	);
 
 	const formulateTaskTemplate = validated.formulateTask ?? FORMULATE_TASK_TEMPLATES[criticLocale];
-	const formulateTask = renderInitialClause(formulateTaskTemplate, clarityInstruction);
+	const formulateTask = renderInitialClause(
+		formulateTaskTemplate,
+		clarityInstruction,
+		completionInstruction,
+	);
 
 	const criticRespondInLanguage = validated.criticRespondInLanguage ?? criticDict.respondInLanguage;
 	const criticActorFacingLanguage =
@@ -576,6 +625,7 @@ export function resolveLocalizedPrompts(
 		clarification,
 		critique,
 		clarityInstruction,
+		completionInstruction,
 		actorLanguageInstruction,
 		criticLanguageInstruction,
 		criticRespondInLanguage,

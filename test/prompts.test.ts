@@ -11,6 +11,7 @@ import {
 	formatActorInitialPrompt,
 	formatClarificationMessage,
 	formatCritiqueMessage,
+	resolveCompletionMessage,
 	resolveLocalizedPrompts,
 	squashIterationEntries,
 	validatePromptTemplate,
@@ -127,6 +128,9 @@ describe("prompts and message squashing", () => {
 				DEFAULT_PROMPTS.criticTask,
 			].join("\n\n"),
 		);
+		expect(firstPrompt.text).toContain(
+			"When the task is finished, call finish_task with a short completion message in summary.",
+		);
 
 		const secondPrompt = buildCriticReviewPrompt({
 			prompts: DEFAULT_PROMPTS,
@@ -141,6 +145,7 @@ describe("prompts and message squashing", () => {
 		expect(secondPrompt.text).not.toContain("Implement binary search");
 		expect(secondPrompt.text).not.toContain(DEFAULT_PROMPTS.taskHeader);
 		expect(secondPrompt.text).not.toContain(DEFAULT_PROMPTS.criticTask);
+		expect(secondPrompt.text).not.toContain(DEFAULT_PROMPTS.completionInstruction);
 	});
 
 	it("includes mid-task user clarifications alongside squashed output", () => {
@@ -172,6 +177,17 @@ describe("prompts and message squashing", () => {
 		expect(formulate.text).toBe(
 			`# User query\nadd retry logic to fetch client\n\n${DEFAULT_PROMPTS.formulateTask}`,
 		);
+		expect(formulate.text).toContain(
+			"When the task is finished, call finish_task with a short completion message in summary.",
+		);
+
+		const formulateSubsequent = buildCriticFormulatePrompt(
+			DEFAULT_PROMPTS,
+			"also handle HTTP 503",
+			undefined,
+			false,
+		);
+		expect(formulateSubsequent.text).not.toContain(DEFAULT_PROMPTS.completionInstruction);
 
 		const critique = formatCritiqueMessage(DEFAULT_PROMPTS, "Handle HTTP 429 Retry-After header.");
 		expect(critique).toBe("# Agent critique\nHandle HTTP 429 Retry-After header.");
@@ -258,9 +274,13 @@ describe("prompts and message squashing", () => {
 		);
 		expect(formulateSubsequent.text).not.toContain("English");
 		expect(formulateSubsequent.text).not.toContain(LOCALE_DICTIONARIES.ru.clarityInstruction);
+		expect(formulateSubsequent.text).not.toContain(LOCALE_DICTIONARIES.ru.completionInstruction);
 		expect(formulateFirst.text).toContain(LOCALE_DICTIONARIES.ru.clarityInstruction);
+		expect(formulateFirst.text).toContain(LOCALE_DICTIONARIES.ru.completionInstruction);
 		expect(criticFirst.text).toContain(LOCALE_DICTIONARIES.ru.clarityInstruction);
+		expect(criticFirst.text).toContain(LOCALE_DICTIONARIES.ru.completionInstruction);
 		expect(criticSecond.text).not.toContain(LOCALE_DICTIONARIES.ru.clarityInstruction);
+		expect(criticSecond.text).not.toContain(LOCALE_DICTIONARIES.ru.completionInstruction);
 	});
 
 	it("preserves leading/trailing whitespace and whitespace-sensitive code blocks verbatim while ignoring whitespace-only blocks", () => {
@@ -469,5 +489,60 @@ describe("prompts and message squashing", () => {
 			`T=${adversarialTask}\nC=NOTE=${adversarialClarification}\nO=${adversarialOutput}`,
 		);
 		expect(formatCritiqueMessage(prompts, adversarialFollowup)).toBe(`CRIT=${adversarialFollowup}`);
+	});
+
+	it("keeps completionInstruction configurable via templates and resolves missing/blank finish_task summaries to localized taskFinishedNote", () => {
+		const customCompletionPrompts = resolveLocalizedPrompts("de", "ru", {
+			completionInstruction: "Передай итоговую сводку в finish_task.summary.",
+			criticInitialReview:
+				"TASK: {{task}}\nOUT: {{output}}\n{{clarityInstruction}} | {{completionInstruction}}",
+			formulateInitial: "QUERY: {{query}}\n{{completionInstruction}}",
+		});
+
+		const initialReview = buildCriticReviewPrompt({
+			prompts: customCompletionPrompts,
+			initialTask: "Implement cache",
+			squashedOutput: "Cache ready.",
+			includeCriticTask: true,
+			clarifications: [],
+			criticLanguage: "ru",
+			actorLanguage: "de",
+		});
+		expect(initialReview.text).toContain("Передай итоговую сводку в finish_task.summary.");
+
+		const initialFormulate = buildCriticFormulatePrompt(
+			customCompletionPrompts,
+			"check cache",
+			undefined,
+			true,
+			{ criticLanguage: "ru", actorLanguage: "de" },
+		);
+		expect(initialFormulate.text).toBe(
+			"QUERY: check cache\nПередай итоговую сводку в finish_task.summary.",
+		);
+
+		// Disallow {{completionInstruction}} in subsequent-turn templates
+		expect(() =>
+			validatePromptTemplate("criticReview", "{{output}} {{completionInstruction}}"),
+		).toThrow(/Invalid placeholder "\{\{completionInstruction\}\}" in "prompts\.criticReview"/);
+		expect(() =>
+			validatePromptTemplate("formulateFollowup", "{{query}} {{completionInstruction}}"),
+		).toThrow(
+			/Invalid placeholder "\{\{completionInstruction\}\}" in "prompts\.formulateFollowup"/,
+		);
+
+		// resolveCompletionMessage preserves summary verbatim when present and falls back to localized taskFinishedNote when absent/blank
+		expect(resolveCompletionMessage(customCompletionPrompts, "  Done: 3 files verified.  ")).toBe(
+			"  Done: 3 files verified.  ",
+		);
+		expect(resolveCompletionMessage(customCompletionPrompts, undefined)).toBe(
+			LOCALE_DICTIONARIES.de.taskFinishedNote,
+		);
+		expect(resolveCompletionMessage(customCompletionPrompts, "")).toBe(
+			LOCALE_DICTIONARIES.de.taskFinishedNote,
+		);
+		expect(resolveCompletionMessage(customCompletionPrompts, "   \n\t  ")).toBe(
+			LOCALE_DICTIONARIES.de.taskFinishedNote,
+		);
 	});
 });
