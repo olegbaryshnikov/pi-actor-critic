@@ -1,19 +1,28 @@
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import { CONFIG_DIR_NAME, type ExtensionAPI, getAgentDir } from "@earendil-works/pi-coding-agent";
+import { type ExtensionAPI, getAgentDir } from "@earendil-works/pi-coding-agent";
 import {
 	FINISH_TASK_TOOL_NAME,
 	type LocalePromptsSubset,
-	SUPPORTED_LOCALES,
+	type ResolvedPromptOverrides,
 	type SupportedLocale,
+	getExplicitPromptOverrides,
 	resolveLocale,
 	resolveLocalizedPrompts,
 } from "./i18n.ts";
+import {
+	PROMPT_PLACEHOLDERS,
+	type PromptTemplateKey,
+	type PromptTemplateSource,
+	type ResolveTemplateSourceOptions,
+	resolvePromptTemplateSource,
+} from "./templates.ts";
 
 export { FINISH_TASK_TOOL_NAME };
 
 export const CONFIG_FILE_NAME = "actor-critic.json";
+export const CONFIG_DIR_NAME = ".pi";
 
 export const FOLLOWUP_FRAMINGS = ["user", "critique"] as const;
 export type FollowupFraming = (typeof FOLLOWUP_FRAMINGS)[number];
@@ -21,7 +30,7 @@ export type FollowupFraming = (typeof FOLLOWUP_FRAMINGS)[number];
 export const MID_TASK_TARGETS = ["critic", "actor"] as const;
 export type MidTaskInputTarget = (typeof MID_TASK_TARGETS)[number];
 
-export const THINKING_LEVELS = [
+export const THINKING_LEVELS: readonly ThinkingLevel[] = [
 	"off",
 	"minimal",
 	"low",
@@ -29,9 +38,13 @@ export const THINKING_LEVELS = [
 	"high",
 	"xhigh",
 	"max",
-] as const satisfies readonly ThinkingLevel[];
+];
 
 export type ActorCriticPromptsConfig = LocalePromptsSubset;
+
+export type PartialActorCriticPromptsConfig = {
+	readonly [K in PromptTemplateKey]?: PromptTemplateSource | undefined;
+};
 
 export interface ActorCriticConfig {
 	readonly enabled: boolean;
@@ -58,7 +71,7 @@ export interface PartialActorCriticConfig {
 	readonly criticModel?: string | null | undefined;
 	readonly criticThinkingLevel?: ThinkingLevel | undefined;
 	readonly criticTools?: readonly string[] | undefined;
-	readonly prompts?: Partial<ActorCriticPromptsConfig> | undefined;
+	readonly prompts?: PartialActorCriticPromptsConfig | undefined;
 }
 
 export const DEFAULT_PROMPTS: ActorCriticPromptsConfig = resolveLocalizedPrompts(
@@ -107,16 +120,6 @@ export function isThinkingLevel(value: unknown): value is ThinkingLevel {
 	return typeof value === "string" && (THINKING_LEVELS as readonly string[]).includes(value);
 }
 
-interface RawPromptsRecord {
-	readonly taskHeader?: unknown;
-	readonly outputHeader?: unknown;
-	readonly clarificationHeader?: unknown;
-	readonly criticTask?: unknown;
-	readonly userQueryHeader?: unknown;
-	readonly formulateTask?: unknown;
-	readonly critiqueHeader?: unknown;
-}
-
 interface RawConfigRecord {
 	readonly enabled?: unknown;
 	readonly followupFraming?: unknown;
@@ -131,8 +134,17 @@ interface RawConfigRecord {
 	readonly prompts?: unknown;
 }
 
+export interface ParsePartialConfigOptions {
+	readonly baseDir?: string | undefined;
+	readonly allowTemplateFiles?: boolean | undefined;
+}
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isPromptTemplateKey(key: string): key is PromptTemplateKey {
+	return Object.hasOwn(PROMPT_PLACEHOLDERS, key);
 }
 
 function parseNonEmptyString(value: unknown, fieldName: string): string {
@@ -169,7 +181,31 @@ function parseOptionalLanguageField(
 	return resolveLocale(value, fieldName);
 }
 
-export function parsePartialConfig(raw: unknown): PartialActorCriticConfig {
+function parsePromptsLayer(
+	rawPrompts: unknown,
+	options?: ResolveTemplateSourceOptions,
+): ResolvedPromptOverrides {
+	if (!isPlainRecord(rawPrompts)) {
+		throw new Error('Invalid "prompts": expected object');
+	}
+
+	const resolved: Partial<Record<PromptTemplateKey, string>> = {};
+	for (const [key, rawValue] of Object.entries(rawPrompts)) {
+		if (!isPromptTemplateKey(key)) {
+			throw new Error(`Unknown prompt key "prompts.${key}"`);
+		}
+		if (rawValue === undefined) {
+			continue;
+		}
+		resolved[key] = resolvePromptTemplateSource(key, rawValue, options);
+	}
+	return resolved;
+}
+
+export function parsePartialConfig(
+	raw: unknown,
+	options?: ParsePartialConfigOptions,
+): PartialActorCriticConfig {
 	if (!isPlainRecord(raw)) {
 		throw new Error("Configuration root must be a JSON object");
 	}
@@ -221,59 +257,13 @@ export function parsePartialConfig(raw: unknown): PartialActorCriticConfig {
 	const criticTools =
 		criticToolsRaw !== undefined ? parseStringArray(criticToolsRaw, "criticTools") : undefined;
 
-	const promptsRaw = record.prompts;
-	let prompts: Partial<ActorCriticPromptsConfig> | undefined;
-	if (promptsRaw !== undefined) {
-		if (!isPlainRecord(promptsRaw)) {
-			throw new Error('Invalid "prompts": expected object');
-		}
-		const promptsRecord = promptsRaw as RawPromptsRecord;
-		prompts = {
-			...(promptsRecord.taskHeader !== undefined
-				? { taskHeader: parseNonEmptyString(promptsRecord.taskHeader, "prompts.taskHeader") }
-				: {}),
-			...(promptsRecord.outputHeader !== undefined
-				? {
-						outputHeader: parseNonEmptyString(promptsRecord.outputHeader, "prompts.outputHeader"),
-					}
-				: {}),
-			...(promptsRecord.clarificationHeader !== undefined
-				? {
-						clarificationHeader: parseNonEmptyString(
-							promptsRecord.clarificationHeader,
-							"prompts.clarificationHeader",
-						),
-					}
-				: {}),
-			...(promptsRecord.criticTask !== undefined
-				? { criticTask: parseNonEmptyString(promptsRecord.criticTask, "prompts.criticTask") }
-				: {}),
-			...(promptsRecord.userQueryHeader !== undefined
-				? {
-						userQueryHeader: parseNonEmptyString(
-							promptsRecord.userQueryHeader,
-							"prompts.userQueryHeader",
-						),
-					}
-				: {}),
-			...(promptsRecord.formulateTask !== undefined
-				? {
-						formulateTask: parseNonEmptyString(
-							promptsRecord.formulateTask,
-							"prompts.formulateTask",
-						),
-					}
-				: {}),
-			...(promptsRecord.critiqueHeader !== undefined
-				? {
-						critiqueHeader: parseNonEmptyString(
-							promptsRecord.critiqueHeader,
-							"prompts.critiqueHeader",
-						),
-					}
-				: {}),
-		};
-	}
+	const prompts =
+		record.prompts !== undefined
+			? parsePromptsLayer(record.prompts, {
+					baseDir: options?.baseDir,
+					allowFiles: options?.allowTemplateFiles,
+				})
+			: undefined;
 
 	return {
 		enabled,
@@ -290,36 +280,34 @@ export function parsePartialConfig(raw: unknown): PartialActorCriticConfig {
 	};
 }
 
-function extractExplicitPromptOverrides(
-	base: ActorCriticConfig,
-): Partial<ActorCriticPromptsConfig> {
+function extractExplicitPromptOverrides(base: ActorCriticConfig): ResolvedPromptOverrides {
+	const registered = getExplicitPromptOverrides(base.prompts);
 	const baseDefaults = resolveLocalizedPrompts(base.actorLanguage, base.criticLanguage);
-	return {
-		...(base.prompts.taskHeader !== baseDefaults.taskHeader
-			? { taskHeader: base.prompts.taskHeader }
-			: {}),
-		...(base.prompts.outputHeader !== baseDefaults.outputHeader
-			? { outputHeader: base.prompts.outputHeader }
-			: {}),
-		...(base.prompts.clarificationHeader !== baseDefaults.clarificationHeader
-			? { clarificationHeader: base.prompts.clarificationHeader }
-			: {}),
-		...(base.prompts.criticTask !== baseDefaults.criticTask
-			? { criticTask: base.prompts.criticTask }
-			: {}),
-		...(base.prompts.userQueryHeader !== baseDefaults.userQueryHeader
-			? { userQueryHeader: base.prompts.userQueryHeader }
-			: {}),
-		...(base.prompts.formulateTask !== baseDefaults.formulateTask
-			? { formulateTask: base.prompts.formulateTask }
-			: {}),
-		...(base.prompts.critiqueHeader !== baseDefaults.critiqueHeader
-			? { critiqueHeader: base.prompts.critiqueHeader }
-			: {}),
-	};
+	const merged: Partial<Record<PromptTemplateKey, string>> = { ...registered };
+
+	for (const key of Object.keys(PROMPT_PLACEHOLDERS) as PromptTemplateKey[]) {
+		if (merged[key] !== undefined) {
+			continue;
+		}
+		const currentVal = base.prompts[key];
+		const defaultVal = baseDefaults[key];
+		if (typeof currentVal === "string" && currentVal !== defaultVal) {
+			merged[key] = currentVal;
+		}
+	}
+
+	return merged;
 }
 
 export function mergeConfigs(
+	base: ActorCriticConfig,
+	...layers: readonly (PartialActorCriticConfig | undefined)[]
+): ActorCriticConfig {
+	return mergeConfigsWithOptions(undefined, base, ...layers);
+}
+
+function mergeConfigsWithOptions(
+	templateOptions: ResolveTemplateSourceOptions | undefined,
 	base: ActorCriticConfig,
 	...layers: readonly (PartialActorCriticConfig | undefined)[]
 ): ActorCriticConfig {
@@ -333,7 +321,7 @@ export function mergeConfigs(
 	let criticModel = base.criticModel;
 	let criticThinkingLevel = base.criticThinkingLevel;
 	let criticTools: readonly string[] = [...base.criticTools];
-	let promptOverrides: Partial<ActorCriticPromptsConfig> = extractExplicitPromptOverrides(base);
+	let promptOverrides: ResolvedPromptOverrides = extractExplicitPromptOverrides(base);
 
 	for (const layer of layers) {
 		if (layer === undefined) {
@@ -376,25 +364,10 @@ export function mergeConfigs(
 			criticTools = [...layer.criticTools];
 		}
 		if (layer.prompts !== undefined) {
+			const resolvedLayerPrompts = parsePromptsLayer(layer.prompts, templateOptions);
 			promptOverrides = {
 				...promptOverrides,
-				...(layer.prompts.taskHeader !== undefined ? { taskHeader: layer.prompts.taskHeader } : {}),
-				...(layer.prompts.outputHeader !== undefined
-					? { outputHeader: layer.prompts.outputHeader }
-					: {}),
-				...(layer.prompts.clarificationHeader !== undefined
-					? { clarificationHeader: layer.prompts.clarificationHeader }
-					: {}),
-				...(layer.prompts.criticTask !== undefined ? { criticTask: layer.prompts.criticTask } : {}),
-				...(layer.prompts.userQueryHeader !== undefined
-					? { userQueryHeader: layer.prompts.userQueryHeader }
-					: {}),
-				...(layer.prompts.formulateTask !== undefined
-					? { formulateTask: layer.prompts.formulateTask }
-					: {}),
-				...(layer.prompts.critiqueHeader !== undefined
-					? { critiqueHeader: layer.prompts.critiqueHeader }
-					: {}),
+				...resolvedLayerPrompts,
 			};
 		}
 	}
@@ -420,7 +393,10 @@ export function readConfigFileIfExists(filePath: string): PartialActorCriticConf
 	}
 	const text = readFileSync(filePath, "utf-8");
 	const parsed: unknown = JSON.parse(text);
-	return parsePartialConfig(parsed);
+	return parsePartialConfig(parsed, {
+		baseDir: dirname(filePath),
+		allowTemplateFiles: true,
+	});
 }
 
 export function registerExtensionFlags(pi: ExtensionAPI): void {
@@ -433,11 +409,11 @@ export function registerExtensionFlags(pi: ExtensionAPI): void {
 		type: "boolean",
 	});
 	pi.registerFlag(EXTENSION_FLAGS.followupFraming, {
-		description: 'Critic follow-up framing for Actor ("user" or "critique")',
+		description: "How Critic follow-ups are presented to Actor (user | critique)",
 		type: "string",
 	});
 	pi.registerFlag(EXTENSION_FLAGS.midTaskTarget, {
-		description: 'Mid-task user message routing target ("critic" or "actor")',
+		description: "Recipient for mid-task user inputs (critic | actor)",
 		type: "string",
 	});
 	pi.registerFlag(EXTENSION_FLAGS.formulateTask, {
@@ -449,19 +425,19 @@ export function registerExtensionFlags(pi: ExtensionAPI): void {
 		type: "string",
 	});
 	pi.registerFlag(EXTENSION_FLAGS.actorLanguage, {
-		description: `Language preference for Actor (${SUPPORTED_LOCALES.join(", ")})`,
+		description: "Language preference for Actor (en, ru, zh-CN, es, pt, fr, de, ja, ko, ar, hi)",
 		type: "string",
 	});
 	pi.registerFlag(EXTENSION_FLAGS.criticLanguage, {
-		description: `Language preference for Critic (${SUPPORTED_LOCALES.join(", ")})`,
+		description: "Language preference for Critic (en, ru, zh-CN, es, pt, fr, de, ja, ko, ar, hi)",
 		type: "string",
 	});
 	pi.registerFlag(EXTENSION_FLAGS.criticModel, {
-		description: 'Model override for Critic (e.g. "anthropic/claude-sonnet-4-6")',
+		description: "Model override for Critic (provider/model-id)",
 		type: "string",
 	});
 	pi.registerFlag(EXTENSION_FLAGS.criticThinking, {
-		description: "Thinking level override for Critic",
+		description: "Thinking level override for Critic (off|minimal|low|medium|high|xhigh|max)",
 		type: "string",
 	});
 }
@@ -469,7 +445,13 @@ export function registerExtensionFlags(pi: ExtensionAPI): void {
 export function readFlagConfigLayer(pi: ExtensionAPI): PartialActorCriticConfig {
 	const enableFlag = pi.getFlag(EXTENSION_FLAGS.enable);
 	const disableFlag = pi.getFlag(EXTENSION_FLAGS.disable);
-	const enabled = disableFlag === true ? false : enableFlag === true ? true : undefined;
+
+	let enabled: boolean | undefined;
+	if (disableFlag === true) {
+		enabled = false;
+	} else if (enableFlag === true) {
+		enabled = true;
+	}
 
 	const framingFlag = pi.getFlag(EXTENSION_FLAGS.followupFraming);
 	if (framingFlag !== undefined && !isFollowupFraming(framingFlag)) {
@@ -482,11 +464,11 @@ export function readFlagConfigLayer(pi: ExtensionAPI): PartialActorCriticConfig 
 	}
 
 	const formulateFlag = pi.getFlag(EXTENSION_FLAGS.formulateTask);
-	const formulateTaskWithCritic = typeof formulateFlag === "boolean" ? formulateFlag : undefined;
+	const formulateTaskWithCritic = formulateFlag === true ? true : undefined;
 
 	const maxIterFlag = pi.getFlag(EXTENSION_FLAGS.maxIterations);
 	let maxIterations: number | undefined;
-	if (typeof maxIterFlag === "string") {
+	if (typeof maxIterFlag === "string" && maxIterFlag.trim().length > 0) {
 		const parsed = Number(maxIterFlag);
 		maxIterations = parseNonNegativeInt(parsed, `--${EXTENSION_FLAGS.maxIterations}`);
 	}
@@ -565,11 +547,28 @@ export function loadEffectiveConfig(options: LoadConfigOptions): LoadConfigResul
 		}
 	}
 
-	const config = mergeConfigs(
+	let programmaticLayer: PartialActorCriticConfig | undefined;
+	if (options.programmatic !== undefined) {
+		try {
+			programmaticLayer = parsePartialConfig(options.programmatic, {
+				baseDir: options.isProjectTrusted ? options.cwd : undefined,
+				allowTemplateFiles: true,
+			});
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			warnings.push(`Invalid programmatic actor-critic config: ${message}`);
+		}
+	}
+
+	const config = mergeConfigsWithOptions(
+		{
+			baseDir: options.isProjectTrusted ? options.cwd : undefined,
+			allowFiles: true,
+		},
 		DEFAULT_CONFIG,
 		globalLayer,
 		projectLayer,
-		options.programmatic,
+		programmaticLayer,
 		options.flags,
 		options.runtime,
 	);

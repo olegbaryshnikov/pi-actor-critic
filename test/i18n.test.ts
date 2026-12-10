@@ -59,9 +59,9 @@ describe("i18n locale resolution and dictionary completeness", () => {
 			expect(dict.formulateTask).toContain(dict.clarityInstruction);
 			expect(dict.formulateFollowup).not.toContain(dict.clarityInstruction);
 
-			// Cross-language templates must contain the {language} placeholder
-			expect(dict.actorFacingLanguageTemplate).toContain("{language}");
-			expect(dict.mixedLanguageTemplate).toContain("{language}");
+			// Cross-language templates must contain the {{language}} placeholder
+			expect(dict.actorFacingLanguageTemplate).toContain("{{language}}");
+			expect(dict.mixedLanguageTemplate).toContain("{{language}}");
 		}
 
 		expect(LOCALE_DICTIONARIES.en.clarityInstruction).toBe(

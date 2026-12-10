@@ -21,12 +21,13 @@ import {
 	registerExtensionFlags,
 } from "./config.ts";
 import { CriticRunner } from "./critic.ts";
-import { SUPPORTED_LOCALES, getLocaleMessages, resolveLocale } from "./i18n.ts";
+import { SUPPORTED_LOCALES, resolveLocale } from "./i18n.ts";
 import {
 	type CriticClarification,
-	applyActorInitialLanguage,
 	buildCriticFormulatePrompt,
 	buildCriticReviewPrompt,
+	formatActorInitialPrompt,
+	formatClarificationMessage,
 	formatCritiqueMessage,
 	squashIterationEntries,
 } from "./prompts.ts";
@@ -51,7 +52,9 @@ export {
 	MID_TASK_TARGETS,
 	type MidTaskInputTarget,
 	mergeConfigs,
+	type ParsePartialConfigOptions,
 	type PartialActorCriticConfig,
+	type PartialActorCriticPromptsConfig,
 	parsePartialConfig,
 	readConfigFileIfExists,
 	THINKING_LEVELS,
@@ -65,11 +68,14 @@ export {
 export {
 	buildActorLanguageInstruction,
 	buildCriticLanguageInstruction,
+	type CriticLanguageTemplateSet,
+	getExplicitPromptOverrides,
 	getLocaleMessages,
 	isSupportedLocale,
 	LOCALE_DICTIONARIES,
 	type LocaleMessages,
 	type LocalePromptsSubset,
+	type ResolvedPromptOverrides,
 	resolveLocale,
 	resolveLocalizedPrompts,
 	SUPPORTED_LOCALES,
@@ -85,10 +91,25 @@ export {
 	type CriticPromptPayload,
 	EMPTY_OUTPUT_PLACEHOLDER,
 	extractAssistantText,
+	formatActorInitialPrompt,
+	formatClarificationMessage,
 	formatCritiqueMessage,
 	squashAssistantMessages,
 	squashIterationEntries,
 } from "./prompts.ts";
+export {
+	isPromptTemplateFileSource,
+	PROMPT_PLACEHOLDERS,
+	type PromptTemplateFileSource,
+	type PromptTemplateKey,
+	type PromptTemplateSource,
+	type ResolveTemplateSourceOptions,
+	renderPromptTemplate,
+	resolvePromptTemplateSource,
+	type TemplateToken,
+	validateAndParseTemplate,
+	validatePromptTemplate,
+} from "./templates.ts";
 
 export const STATE_ENTRY_TYPE = "actor-critic-state";
 export const CRITIQUE_MESSAGE_TYPE = "actor-critic-critique";
@@ -167,7 +188,9 @@ function parsePersistedState(raw: unknown): PersistedState | undefined {
 	let runtimeOverrides: PartialActorCriticConfig | undefined;
 	if (record.runtimeOverrides !== undefined) {
 		try {
-			runtimeOverrides = parsePartialConfig(record.runtimeOverrides);
+			runtimeOverrides = parsePartialConfig(record.runtimeOverrides, {
+				allowTemplateFiles: false,
+			});
 		} catch {
 			runtimeOverrides = undefined;
 		}
@@ -530,7 +553,7 @@ export function createActorCriticExtension(
 					return;
 				}
 				if (critic.isRunning) {
-					const formatted = `${config.prompts.clarificationHeader}\n${rawArgs}`;
+					const formatted = formatClarificationMessage(config.prompts, rawArgs);
 					await critic.steer(formatted);
 				} else {
 					pendingClarifications.push({ text: rawArgs });
@@ -581,7 +604,7 @@ export function createActorCriticExtension(
 			if (loopActive && event.source !== "extension") {
 				if (config.midTaskInputTarget === "critic") {
 					if (critic.isRunning) {
-						const formatted = `${config.prompts.clarificationHeader}\n${event.text}`;
+						const formatted = formatClarificationMessage(config.prompts, event.text);
 						await critic.steer(formatted, event.images);
 					} else {
 						pendingClarifications.push({
@@ -655,10 +678,8 @@ export function createActorCriticExtension(
 					recordOutcome("finished");
 					resetLoopTransientState();
 					updateStatusUi(ctx);
-					const fallbackNote = getLocaleMessages(
-						config.actorLanguage ?? config.criticLanguage,
-					).taskFinishedNote;
-					const note = decision.assistantText || decision.summary || fallbackNote;
+					const note =
+						decision.assistantText || decision.summary || config.prompts.taskFinishedNote;
 					pi.sendMessage(
 						{
 							customType: CRITIQUE_MESSAGE_TYPE,
@@ -675,7 +696,7 @@ export function createActorCriticExtension(
 				persistState();
 
 				const actorPromptText = isActorFirstDialog
-					? applyActorInitialLanguage(decision.followUp, config.actorLanguage)
+					? formatActorInitialPrompt(config.prompts, decision.followUp, config.actorLanguage)
 					: decision.followUp;
 
 				updateStatusUi(ctx);
@@ -704,12 +725,19 @@ export function createActorCriticExtension(
 			}
 
 			updateStatusUi(ctx);
-			if (isActorFirstDialog && config.actorLanguage !== undefined) {
-				return {
-					action: "transform",
-					text: applyActorInitialLanguage(event.text, config.actorLanguage),
-					...(event.images !== undefined ? { images: [...event.images] } : {}),
-				};
+			if (isActorFirstDialog) {
+				const transformed = formatActorInitialPrompt(
+					config.prompts,
+					event.text,
+					config.actorLanguage,
+				);
+				if (transformed !== event.text) {
+					return {
+						action: "transform",
+						text: transformed,
+						...(event.images !== undefined ? { images: [...event.images] } : {}),
+					};
+				}
 			}
 
 			return { action: "continue" };
@@ -735,11 +763,10 @@ export function createActorCriticExtension(
 				return undefined;
 			}
 
-			const emptyPlaceholder = getLocaleMessages(config.criticLanguage).emptyOutputPlaceholder;
 			const squashedOutput = squashIterationEntries(
 				event.context.contextEntries,
 				iterationStartLeafId,
-				emptyPlaceholder,
+				config.prompts.emptyOutputPlaceholder,
 			);
 
 			// Consume transient first-dialog task & mid-task clarifications immediately — never retain task text.

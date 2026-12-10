@@ -1,13 +1,16 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ImageContent } from "@earendil-works/pi-ai";
 import type { ProjectedSessionEntry } from "@earendil-works/pi-coding-agent";
-import type { ActorCriticPromptsConfig } from "./config.ts";
+import { type ActorCriticPromptsConfig, DEFAULT_PROMPTS } from "./config.ts";
 import {
 	type SupportedLocale,
 	buildActorLanguageInstruction,
 	buildCriticLanguageInstruction,
+	getExplicitPromptOverrides,
 	getLocaleMessages,
+	resolveLocalizedPrompts,
 } from "./i18n.ts";
+import { PROMPT_PLACEHOLDERS, renderPromptTemplate } from "./templates.ts";
 
 export const EMPTY_OUTPUT_PLACEHOLDER: string = getLocaleMessages("en").emptyOutputPlaceholder;
 
@@ -36,6 +39,31 @@ export interface BuildCriticFormulatePromptOptions {
 	readonly criticLanguage?: SupportedLocale | undefined;
 	readonly actorLanguage?: SupportedLocale | undefined;
 }
+
+const ACTOR_INITIAL_OPTIONALS: ReadonlySet<"task" | "languageInstruction"> = new Set([
+	"languageInstruction",
+]);
+
+const CRITIC_INITIAL_OPTIONALS: ReadonlySet<
+	"task" | "clarifications" | "output" | "clarityInstruction" | "languageInstruction"
+> = new Set(["clarifications", "clarityInstruction", "languageInstruction"]);
+
+const CRITIC_REVIEW_OPTIONALS: ReadonlySet<"clarifications" | "output"> = new Set([
+	"clarifications",
+]);
+
+const FORMULATE_INITIAL_OPTIONALS: ReadonlySet<
+	"task" | "query" | "clarityInstruction" | "languageInstruction"
+> = new Set(["clarityInstruction", "languageInstruction"]);
+
+const FORMULATE_INITIAL_EMPTY_QUERY_OPTIONALS: ReadonlySet<
+	"task" | "query" | "clarityInstruction" | "languageInstruction"
+> = new Set(["task", "query", "clarityInstruction", "languageInstruction"]);
+
+const FORMULATE_FOLLOWUP_EMPTY_QUERY_OPTIONALS: ReadonlySet<"task" | "query"> = new Set([
+	"task",
+	"query",
+]);
 
 function hasNonWhitespace(value: string): boolean {
 	return value.trim().length > 0;
@@ -143,28 +171,97 @@ export function squashAssistantMessages(
 	return blocks.length > 0 ? blocks.join("\n\n") : emptyPlaceholder;
 }
 
+function resolveEffectivePromptsForCall(
+	prompts: ActorCriticPromptsConfig,
+	actorLanguage: SupportedLocale | undefined,
+	criticLanguage: SupportedLocale | undefined,
+): ActorCriticPromptsConfig {
+	if (
+		prompts === DEFAULT_PROMPTS &&
+		(actorLanguage !== undefined || criticLanguage !== undefined)
+	) {
+		return resolveLocalizedPrompts(actorLanguage, criticLanguage);
+	}
+	return prompts;
+}
+
+function resolveCriticLanguageForCall(
+	prompts: ActorCriticPromptsConfig,
+	criticLanguage: SupportedLocale | undefined,
+	actorLanguage: SupportedLocale | undefined,
+): string {
+	if (prompts.criticLanguageInstruction !== undefined) {
+		return prompts.criticLanguageInstruction;
+	}
+	return (
+		buildCriticLanguageInstruction(criticLanguage, actorLanguage, {
+			respondInLanguage: prompts.criticRespondInLanguage,
+			actorFacingLanguageTemplate: prompts.criticActorFacingLanguage,
+			mixedLanguageTemplate: prompts.criticMixedLanguage,
+		}) ?? ""
+	);
+}
+
 /**
- * Attach Actor's initial language preference once alongside its first task prompt,
+ * Render Actor's initial input prompt using `prompts.actorInitial` and `prompts.actorLanguageInstruction`,
  * preserving the original user/task text (including leading/trailing whitespace) verbatim.
  */
+export function formatActorInitialPrompt(
+	prompts: ActorCriticPromptsConfig,
+	text: string,
+	actorLanguage?: SupportedLocale | undefined,
+): string {
+	const effectivePrompts = resolveEffectivePromptsForCall(prompts, actorLanguage, undefined);
+	const languageInstruction =
+		effectivePrompts.actorLanguageInstruction ?? buildActorLanguageInstruction(actorLanguage) ?? "";
+
+	if (!hasNonWhitespace(text)) {
+		const explicit = getExplicitPromptOverrides(effectivePrompts);
+		if (explicit.actorInitial === undefined) {
+			return languageInstruction !== "" ? languageInstruction : text;
+		}
+	}
+
+	return renderPromptTemplate(
+		effectivePrompts.actorInitial,
+		PROMPT_PLACEHOLDERS.actorInitial,
+		{
+			task: text,
+			languageInstruction,
+		},
+		"prompts.actorInitial",
+		ACTOR_INITIAL_OPTIONALS,
+	);
+}
+
 export function applyActorInitialLanguage(
 	text: string,
 	actorLanguage: SupportedLocale | undefined,
+	prompts: ActorCriticPromptsConfig = DEFAULT_PROMPTS,
 ): string {
-	const instruction = buildActorLanguageInstruction(actorLanguage);
-	if (instruction === undefined) {
-		return text;
-	}
-	return hasNonWhitespace(text) ? `${text}\n\n${instruction}` : instruction;
+	return formatActorInitialPrompt(prompts, text, actorLanguage);
+}
+
+export function formatClarificationMessage(
+	prompts: ActorCriticPromptsConfig,
+	clarificationsText: string,
+): string {
+	return renderPromptTemplate(
+		prompts.clarification,
+		PROMPT_PLACEHOLDERS.clarification,
+		{ clarifications: clarificationsText },
+		"prompts.clarification",
+	);
 }
 
 export function buildCriticReviewPrompt(input: BuildCriticReviewPromptInput): CriticPromptPayload {
-	const sections: string[] = [];
+	const effectivePrompts = resolveEffectivePromptsForCall(
+		input.prompts,
+		input.actorLanguage,
+		input.criticLanguage,
+	);
 	const images: ImageContent[] = [];
 
-	if (input.initialTask !== undefined && hasNonWhitespace(input.initialTask)) {
-		sections.push(`${input.prompts.taskHeader}\n${input.initialTask}`);
-	}
 	if (input.initialImages !== undefined) {
 		images.push(...input.initialImages);
 	}
@@ -179,28 +276,54 @@ export function buildCriticReviewPrompt(input: BuildCriticReviewPromptInput): Cr
 		}
 	}
 
-	if (clarificationTexts.length > 0) {
-		sections.push(`${input.prompts.clarificationHeader}\n${clarificationTexts.join("\n\n")}`);
-	}
-
-	sections.push(`${input.prompts.outputHeader}\n${input.squashedOutput}`);
+	const formattedClarifications =
+		clarificationTexts.length > 0
+			? formatClarificationMessage(effectivePrompts, clarificationTexts.join("\n\n"))
+			: "";
 
 	if (input.includeCriticTask) {
-		const langInstruction = buildCriticLanguageInstruction(
+		const languageInstruction = resolveCriticLanguageForCall(
+			effectivePrompts,
 			input.criticLanguage,
 			input.actorLanguage,
 		);
-		const instructionBlock =
-			langInstruction !== undefined
-				? `${input.prompts.criticTask}\n${langInstruction}`
-				: input.prompts.criticTask;
-		sections.push(instructionBlock);
+		const hasTask = input.initialTask !== undefined && hasNonWhitespace(input.initialTask);
+		const explicit = getExplicitPromptOverrides(effectivePrompts);
+
+		const initialTemplate =
+			!hasTask && explicit.criticInitialReview === undefined
+				? `{{clarifications}}\n\n${effectivePrompts.outputHeader}\n{{output}}\n\n${effectivePrompts.criticTask}\n{{languageInstruction}}`
+				: effectivePrompts.criticInitialReview;
+
+		const text = renderPromptTemplate(
+			initialTemplate,
+			PROMPT_PLACEHOLDERS.criticInitialReview,
+			{
+				task: hasTask ? (input.initialTask ?? "") : "",
+				clarifications: formattedClarifications,
+				output: input.squashedOutput,
+				clarityInstruction: effectivePrompts.clarityInstruction,
+				languageInstruction,
+			},
+			"prompts.criticInitialReview",
+			CRITIC_INITIAL_OPTIONALS,
+		);
+
+		return { text, images };
 	}
 
-	return {
-		text: sections.join("\n\n"),
-		images,
-	};
+	const text = renderPromptTemplate(
+		effectivePrompts.criticReview,
+		PROMPT_PLACEHOLDERS.criticReview,
+		{
+			clarifications: formattedClarifications,
+			output: input.squashedOutput,
+		},
+		"prompts.criticReview",
+		CRITIC_REVIEW_OPTIONALS,
+	);
+
+	return { text, images };
 }
 
 export function buildCriticFormulatePrompt(
@@ -210,30 +333,57 @@ export function buildCriticFormulatePrompt(
 	includeFormulateInstruction: boolean,
 	options?: BuildCriticFormulatePromptOptions | undefined,
 ): CriticPromptPayload {
-	let instruction: string;
+	const effectivePrompts = resolveEffectivePromptsForCall(
+		prompts,
+		options?.actorLanguage,
+		options?.criticLanguage,
+	);
+	const hasQuery = hasNonWhitespace(userQuery);
+	const queryValue = hasQuery ? userQuery : "";
+
+	let text: string;
 	if (includeFormulateInstruction) {
-		const langInstruction = buildCriticLanguageInstruction(
+		const languageInstruction = resolveCriticLanguageForCall(
+			effectivePrompts,
 			options?.criticLanguage,
 			options?.actorLanguage,
 		);
-		instruction =
-			langInstruction !== undefined
-				? `${prompts.formulateTask}\n${langInstruction}`
-				: prompts.formulateTask;
+		text = renderPromptTemplate(
+			effectivePrompts.formulateInitial,
+			PROMPT_PLACEHOLDERS.formulateInitial,
+			{
+				task: queryValue,
+				query: queryValue,
+				clarityInstruction: effectivePrompts.clarityInstruction,
+				languageInstruction,
+			},
+			"prompts.formulateInitial",
+			hasQuery ? FORMULATE_INITIAL_OPTIONALS : FORMULATE_INITIAL_EMPTY_QUERY_OPTIONALS,
+		);
 	} else {
-		instruction = getLocaleMessages(options?.criticLanguage).formulateFollowup;
+		text = renderPromptTemplate(
+			effectivePrompts.formulateFollowup,
+			PROMPT_PLACEHOLDERS.formulateFollowup,
+			{
+				task: queryValue,
+				query: queryValue,
+			},
+			"prompts.formulateFollowup",
+			hasQuery ? undefined : FORMULATE_FOLLOWUP_EMPTY_QUERY_OPTIONALS,
+		);
 	}
 
-	const querySection = hasNonWhitespace(userQuery)
-		? `${prompts.userQueryHeader}\n${userQuery}`
-		: prompts.userQueryHeader;
-
 	return {
-		text: `${querySection}\n\n${instruction}`,
+		text,
 		images: images !== undefined ? [...images] : [],
 	};
 }
 
 export function formatCritiqueMessage(prompts: ActorCriticPromptsConfig, followUp: string): string {
-	return `${prompts.critiqueHeader}\n${followUp}`;
+	return renderPromptTemplate(
+		prompts.critique,
+		PROMPT_PLACEHOLDERS.critique,
+		{ followup: followUp },
+		"prompts.critique",
+	);
 }

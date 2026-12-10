@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import {
@@ -21,6 +21,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+	CONFIG_FILE_NAME,
 	CRITIQUE_MESSAGE_TYPE,
 	FINISH_TASK_TOOL_NAME,
 	type PartialActorCriticConfig,
@@ -1359,5 +1360,131 @@ export default function (pi: ExtensionAPI): void {
 			'[actor-critic] Critic model "missing-provider/nonexistent-model" could not be resolved',
 		);
 		expect(formulateRun.stdout).not.toContain("Task finished");
+	});
+
+	it("runs end-to-end with inline and UTF-8 file templates, custom language/clarity instructions, first-dialog-only setup, and verbatim template-like user content", async () => {
+		const agentDir = makeTempDir("pi-ac-tpl-agent-");
+		mkdirSync(join(agentDir, "prompts"), { recursive: true });
+
+		writeFileSync(
+			join(agentDir, "prompts", "critic-initial.md"),
+			[
+				"<initial-task>",
+				"{{task}}",
+				"</initial-task>",
+				"",
+				"{{clarifications}}",
+				"",
+				"<actor-output>",
+				"{{output}}",
+				"</actor-output>",
+				"",
+				"Verify and call finish_task. {{clarityInstruction}}",
+				"{{languageInstruction}}",
+			].join("\n"),
+			"utf-8",
+		);
+
+		writeFileSync(
+			join(agentDir, "prompts", "critic-review.md"),
+			"{{clarifications}}\n\n<subsequent-output>\n{{output}}\n</subsequent-output>",
+			"utf-8",
+		);
+
+		writeFileSync(
+			join(agentDir, CONFIG_FILE_NAME),
+			JSON.stringify({
+				followupFraming: "critique",
+				actorLanguage: "en",
+				criticLanguage: "ru",
+				prompts: {
+					actorInitial: "[Actor Init]\n{{task}}\n\n{{languageInstruction}}",
+					actorLanguageInstruction: "Reply in {{language}} only.",
+					clarityInstruction: "Кратко и по делу.",
+					criticMixedLanguage: "Думай на {{criticLanguage}}, отвечай агенту на {{language}}.",
+					criticInitialReview: { file: "./prompts/critic-initial.md" },
+					criticReview: { file: "./prompts/critic-review.md" },
+					clarification: "<user-note>\n{{clarifications}}\n</user-note>",
+					critique: "<critic-feedback>\n{{followup}}\n</critic-feedback>",
+				},
+			}),
+			"utf-8",
+		);
+
+		const harness = await createHarness({ agentDir });
+		const actorPrompts: string[][] = [];
+		const criticPrompts: string[][] = [];
+
+		const taskWithBraces = "  Implement Mustache helper rendering `{{task}}` & `{{unknown}}` $&  ";
+		const out1WithBraces = "  Drafted `render('{{output}} {{clarifications}}')`  ";
+		const out2WithBraces = "  Added `$&` and `{{followup}}` unit tests.  ";
+		const critiqueWithBraces = "  Test literal `{{followup}}` and `$$` too.  ";
+
+		let queuedMidTaskNote = false;
+		harness.session.subscribe((event) => {
+			if (!queuedMidTaskNote && event.type === "turn_start") {
+				queuedMidTaskNote = true;
+			}
+		});
+
+		harness.actorFaux.setResponses([
+			(ctx) => {
+				actorPrompts.push(getUserMessages(ctx));
+				return fauxAssistantMessage(out1WithBraces);
+			},
+			(ctx) => {
+				actorPrompts.push(getUserMessages(ctx));
+				return fauxAssistantMessage(out2WithBraces);
+			},
+			(ctx) => {
+				actorPrompts.push(getUserMessages(ctx));
+				return fauxAssistantMessage("Second task complete.");
+			},
+		]);
+
+		harness.criticFaux.setResponses([
+			(ctx) => {
+				criticPrompts.push(getUserMessages(ctx));
+				return fauxAssistantMessage(critiqueWithBraces);
+			},
+			(ctx) => {
+				criticPrompts.push(getUserMessages(ctx));
+				return fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, {})]);
+			},
+			(ctx) => {
+				criticPrompts.push(getUserMessages(ctx));
+				return fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, {})]);
+			},
+		]);
+
+		await harness.session.prompt(taskWithBraces);
+
+		// Actor turn 1 got custom actorInitial + custom actorLanguageInstruction, preserving {{task}} & spaces verbatim
+		expect(actorPrompts[0]?.[0]).toBe(`[Actor Init]\n${taskWithBraces}\n\nReply in English only.`);
+		// Actor turn 2 got custom critique template with literal {{followup}} & $$ preserved
+		expect(actorPrompts[1]?.[1]).toBe(
+			`<critic-feedback>\n${critiqueWithBraces}\n</critic-feedback>`,
+		);
+
+		// Critic turn 1 got UTF-8 file template + custom clarity + custom mixed-language instruction, with empty {{clarifications}} collapsed cleanly
+		expect(criticPrompts[0]?.[0]).toBe(
+			[
+				`<initial-task>\n${taskWithBraces}\n</initial-task>`,
+				`<actor-output>\n${out1WithBraces}\n</actor-output>`,
+				"Verify and call finish_task. Кратко и по делу.\nДумай на Русский (Russian), отвечай агенту на English.",
+			].join("\n\n"),
+		);
+
+		// Critic turn 2 got subsequent-review UTF-8 file template ONLY (no task, no clarity, no language instruction)
+		expect(criticPrompts[1]?.[1]).toBe(
+			`<subsequent-output>\n${out2WithBraces}\n</subsequent-output>`,
+		);
+
+		// Subsequent user prompt in same session: Actor does NOT repeat [Actor Init], Critic gets <user-note> + <subsequent-output>
+		await harness.session.prompt("Add export for `{{clarifications}}`");
+		expect(actorPrompts[2]?.[2]).toBe("Add export for `{{clarifications}}`");
+		expect(criticPrompts[2]?.[2]).toBe(
+			"<user-note>\nAdd export for `{{clarifications}}`\n</user-note>\n\n<subsequent-output>\nSecond task complete.\n</subsequent-output>",
+		);
 	});
 });

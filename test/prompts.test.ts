@@ -8,9 +8,12 @@ import {
 	applyActorInitialLanguage,
 	buildCriticFormulatePrompt,
 	buildCriticReviewPrompt,
+	formatActorInitialPrompt,
+	formatClarificationMessage,
 	formatCritiqueMessage,
 	resolveLocalizedPrompts,
 	squashIterationEntries,
+	validatePromptTemplate,
 } from "../src/index.ts";
 
 function makeEntry(id: string, messages: ProjectedSessionEntry["messages"]): ProjectedSessionEntry {
@@ -317,5 +320,154 @@ describe("prompts and message squashing", () => {
 		expect(formatCritiqueMessage(DEFAULT_PROMPTS, paddedFollowUp)).toBe(
 			`${DEFAULT_PROMPTS.critiqueHeader}\n${paddedFollowUp}`,
 		);
+	});
+
+	it("renders custom complete templates and configurable language/clarity instructions without re-injecting setup on later turns", () => {
+		const prompts = resolveLocalizedPrompts("es", "ru", {
+			actorInitial: "[Actor Setup]\n{{languageInstruction}}\n---\n{{task}}",
+			actorLanguageInstruction: "Responde siempre en {{language}}.",
+			clarityInstruction: "Пиши предельно конкретно.",
+			criticLanguageInstruction:
+				"Рабочий язык: {{criticLanguage}}; язык ответа агенту: {{language}}.",
+			criticInitialReview:
+				"<task>\n{{task}}\n</task>\n\n{{clarifications}}\n\n<output>\n{{output}}\n</output>\n\nReview and call finish_task. {{clarityInstruction}}\n{{languageInstruction}}",
+			criticReview: "{{clarifications}}\n\n<next-output>\n{{output}}\n</next-output>",
+			formulateInitial:
+				"<query>\n{{query}}\n</query>\nFormulate or finish_task. {{clarityInstruction}}\n{{languageInstruction}}",
+			formulateFollowup: "<followup-query>\n{{task}}\n</followup-query>\nFormulate next step.",
+			clarification: "<clarification>\n{{clarifications}}\n</clarification>",
+			critique: "<critique>\n{{followup}}\n</critique>",
+		});
+
+		expect(formatActorInitialPrompt(prompts, "Build parser", "es")).toBe(
+			"[Actor Setup]\nResponde siempre en Español (Spanish).\n---\nBuild parser",
+		);
+
+		const review1 = buildCriticReviewPrompt({
+			prompts,
+			initialTask: "Build parser",
+			squashedOutput: "Wrote parser v1.",
+			includeCriticTask: true,
+			clarifications: [],
+			criticLanguage: "ru",
+			actorLanguage: "es",
+		});
+		expect(review1.text).toBe(
+			[
+				"<task>\nBuild parser\n</task>",
+				"<output>\nWrote parser v1.\n</output>",
+				"Review and call finish_task. Пиши предельно конкретно.\nРабочий язык: Русский (Russian); язык ответа агенту: Español (Spanish).",
+			].join("\n\n"),
+		);
+
+		const review2 = buildCriticReviewPrompt({
+			prompts,
+			squashedOutput: "Wrote parser v2.",
+			includeCriticTask: false,
+			clarifications: [{ text: "Keep zero-copy slices." }],
+			criticLanguage: "ru",
+			actorLanguage: "es",
+		});
+		expect(review2.text).toBe(
+			"<clarification>\nKeep zero-copy slices.\n</clarification>\n\n<next-output>\nWrote parser v2.\n</next-output>",
+		);
+		expect(review2.text).not.toContain("Build parser");
+		expect(review2.text).not.toContain("Пиши предельно конкретно.");
+		expect(review2.text).not.toContain("Español");
+
+		const form1 = buildCriticFormulatePrompt(prompts, "add lexer", undefined, true, {
+			criticLanguage: "ru",
+			actorLanguage: "es",
+		});
+		expect(form1.text).toBe(
+			"<query>\nadd lexer\n</query>\nFormulate or finish_task. Пиши предельно конкретно.\nРабочий язык: Русский (Russian); язык ответа агенту: Español (Spanish).",
+		);
+
+		const form2 = buildCriticFormulatePrompt(prompts, "add AST", undefined, false, {
+			criticLanguage: "ru",
+			actorLanguage: "es",
+		});
+		expect(form2.text).toBe("<followup-query>\nadd AST\n</followup-query>\nFormulate next step.");
+
+		expect(formatClarificationMessage(prompts, "Use UTF-8")).toBe(
+			"<clarification>\nUse UTF-8\n</clarification>",
+		);
+		expect(formatCritiqueMessage(prompts, "Fix EOF token.")).toBe(
+			"<critique>\nFix EOF token.\n</critique>",
+		);
+	});
+
+	it("validates placeholder names strictly per template and rejects expressions, filters, unclosed braces, and disallowed variables", () => {
+		// Disallowed variable for template (e.g. {{task}} is forbidden in subsequent criticReview)
+		expect(() => validatePromptTemplate("criticReview", "# Task\n{{task}}\n{{output}}")).toThrow(
+			/Invalid placeholder "\{\{task\}\}" in "prompts\.criticReview"/,
+		);
+		expect(() => validatePromptTemplate("critique", "{{output}}")).toThrow(
+			/Invalid placeholder "\{\{output\}\}" in "prompts\.critique"/,
+		);
+		expect(() =>
+			validatePromptTemplate("formulateFollowup", "{{query}} {{clarityInstruction}}"),
+		).toThrow(/Invalid placeholder "\{\{clarityInstruction\}\}" in "prompts\.formulateFollowup"/);
+		expect(() => validatePromptTemplate("clarityInstruction", "Clear {{task}}")).toThrow(
+			/allowed: none/,
+		);
+
+		// Expressions, filters, whitespace inside braces, empty braces, and malformed braces
+		expect(() => validatePromptTemplate("criticReview", "{{ 1 + 1 }}")).toThrow(
+			/Invalid placeholder/,
+		);
+		expect(() => validatePromptTemplate("criticReview", "{{output | trim}}")).toThrow(
+			/Invalid placeholder/,
+		);
+		expect(() => validatePromptTemplate("criticReview", "{{ output }}")).toThrow(
+			/Invalid placeholder/,
+		);
+		expect(() => validatePromptTemplate("criticReview", "{{}}")).toThrow(/Invalid placeholder/);
+		expect(() => validatePromptTemplate("criticReview", "Unclosed {{output")).toThrow(
+			/Unclosed "\{\{"/,
+		);
+		expect(() => validatePromptTemplate("criticReview", "Stray output}}")).toThrow(
+			/Unmatched "\}\}"/,
+		);
+
+		// Single braces (e.g. JSON or code snippets inside a template) remain valid literal text
+		expect(
+			validatePromptTemplate("critique", 'JSON example: {"ok": true}\n{{followup}}'),
+		).toContain('{"ok": true}');
+	});
+
+	it("interpolates once without recursively interpreting template-like syntax, replacement patterns, expressions, or whitespace in values", () => {
+		const prompts = resolveLocalizedPrompts("en", "en", {
+			actorInitial: "TASK={{task}}\nLANG={{languageInstruction}}",
+			criticInitialReview: "T={{task}}\nC={{clarifications}}\nO={{output}}",
+			clarification: "NOTE={{clarifications}}",
+			critique: "CRIT={{followup}}",
+		});
+
+		const adversarialTask =
+			"  Render `{{output}}` and `{{languageInstruction}}` and `{{unknown}}` and `{% if x %}$& $$ $1{% endif %}` and `${process.env.HOME}` {{unclosed  \n";
+		const adversarialClarification = "  Clarify `{{task}}` and `{{output}}` and `$'`  ";
+		const adversarialOutput =
+			"  ```ts\nconst tpl = '{{task}} {{clarifications}} {{ 2 * 3 }} $& $$';\n```  \n";
+		const adversarialFollowup = "  Keep `{{followup}}` and `$&` literal!  \n";
+
+		expect(formatActorInitialPrompt(prompts, adversarialTask, "en")).toBe(
+			`TASK=${adversarialTask}\nLANG=Respond in English.`,
+		);
+
+		const review = buildCriticReviewPrompt({
+			prompts,
+			initialTask: adversarialTask,
+			squashedOutput: adversarialOutput,
+			includeCriticTask: true,
+			clarifications: [{ text: adversarialClarification }],
+			criticLanguage: "en",
+			actorLanguage: "en",
+		});
+
+		expect(review.text).toBe(
+			`T=${adversarialTask}\nC=NOTE=${adversarialClarification}\nO=${adversarialOutput}`,
+		);
+		expect(formatCritiqueMessage(prompts, adversarialFollowup)).toBe(`CRIT=${adversarialFollowup}`);
 	});
 });

@@ -59,6 +59,61 @@ Example `.pi/actor-critic.json` (mixed-language setup — Actor in English, Crit
 - **Locale normalization, regional variants & validation**: Tags are case-insensitive and normalize `_` to `-` (e.g. `en_US`, `pt-BR`, `zh-Hans`, `zh`). Regional and script variants fall back by primary language subtag to the canonical supported locale (`en-GB` → `en`, `es-419` → `es`, `zh` / `zh-*` → `zh-CN`). Setting `null` in JSON (or `default` in `/actor-critic`) clears an inherited language setting. Malformed tags or unsupported primary languages (e.g. `it`, `123`, `""`) fail strict validation; invalid file configs emit a warning and fall back to lower valid layers.
 - **Preference semantics**: Language settings express prompt-level preferences and do not hard-enforce model output compliance.
 
+### Prompt Templates (`prompts`)
+
+Every prompt and instruction can be customized in `prompts` as either an inline string or a UTF-8 file reference (`{ "file": "./relative-or-absolute.md" }`):
+
+- **Relative file resolution & trust**: Relative `{ "file": "..." }` paths resolve against the directory of the declaring config file (`~/.pi/agent/` for global config, `.pi/` for trusted project config). Untrusted project configs (`.pi/actor-critic.json` when `ctx.isProjectTrusted()` is `false`) and relative programmatic file paths in untrusted workspaces are ignored.
+- **Single-pass plain-text placeholders**: Placeholders use `{{name}}`, are validated per template on load, and interpolate once without evaluating expressions, recursively interpreting inserted values, escaping code, or trimming whitespace. Empty optional instruction/clarification slots (`{{clarifications}}`, `{{clarityInstruction}}`, `{{languageInstruction}}`) collapse their surrounding blank separator lines cleanly.
+
+| `prompts` Key | Recipient Default | Allowed Placeholders | Used When |
+| --- | --- | --- | --- |
+| `actorInitial` | `actorLanguage` | `{{task}}`, `{{languageInstruction}}` | Actor's first dialog only |
+| `criticInitialReview` | `criticLanguage` | `{{task}}`, `{{clarifications}}`, `{{output}}`, `{{clarityInstruction}}`, `{{languageInstruction}}` | Critic's first review dialog only |
+| `criticReview` | `criticLanguage` | `{{clarifications}}`, `{{output}}` | Subsequent Critic review turns |
+| `formulateInitial` | `criticLanguage` | `{{task}}`, `{{query}}`, `{{clarityInstruction}}`, `{{languageInstruction}}` | Critic's first task-formulation dialog (`formulateTaskWithCritic: true`) |
+| `formulateFollowup` | `criticLanguage` | `{{task}}`, `{{query}}` | Subsequent Critic task-formulation turns |
+| `clarification` | `criticLanguage` | `{{clarifications}}` | Mid-task clarifications and `/critic` steering |
+| `critique` | `actorLanguage` | `{{followup}}` | Critic follow-ups sent to Actor when `followupFraming` is `"critique"` |
+| `clarityInstruction` | `criticLanguage` | _(none)_ | Initial Critic clarity guidance (`{{clarityInstruction}}`) |
+| `actorLanguageInstruction` | `actorLanguage` | `{{language}}` | Actor initial language instruction (`{{languageInstruction}}`) |
+| `criticLanguageInstruction` | `criticLanguage` | `{{language}}`, `{{criticLanguage}}` | Direct override for Critic initial language instruction |
+| `criticRespondInLanguage` | `criticLanguage` | `{{criticLanguage}}` | Critic working-language clause when `criticLanguage` is set |
+| `criticActorFacingLanguage` | `criticLanguage` | `{{language}}`, `{{criticLanguage}}` | Critic Actor-facing clause when `actorLanguage` is set |
+| `criticMixedLanguage` | `criticLanguage` | `{{language}}`, `{{criticLanguage}}` | Critic clause when `criticLanguage` and `actorLanguage` differ |
+| `emptyOutputPlaceholder` / `taskFinishedNote` | `criticLanguage` / `actorLanguage` | _(none)_ | Empty Actor text placeholder and finished-task fallback note |
+
+Section-heading/body overrides (`taskHeader`, `outputHeader`, `clarificationHeader`, `criticTask`, `userQueryHeader`, `formulateTask`, `critiqueHeader`) are also supported when customizing individual defaults without replacing full templates.
+
+Example `.pi/actor-critic.json` + `.pi/prompts/critic-initial.md`:
+
+```json
+{
+	"followupFraming": "critique",
+	"actorLanguage": "en",
+	"criticLanguage": "ru",
+	"prompts": {
+		"criticInitialReview": { "file": "./prompts/critic-initial.md" },
+		"criticReview": "{{clarifications}}\n\n## Вывод агента\n{{output}}",
+		"critique": "## замечания ревьюера\n{{followup}}",
+		"clarityInstruction": "Пиши кратко и по существу."
+	}
+}
+```
+
+```markdown
+## Задача
+{{task}}
+
+{{clarifications}}
+
+## Вывод агента
+{{output}}
+
+Проверь код и тесты в рабочей директории и напиши правки либо вызови finish_task. {{clarityInstruction}}
+{{languageInstruction}}
+```
+
 ### CLI Flags
 
 - `--actor-critic` / `--no-actor-critic` — Enable or disable the loop
