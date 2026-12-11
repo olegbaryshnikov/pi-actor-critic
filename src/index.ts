@@ -122,6 +122,10 @@ export const COMPLETION_ENTRY_TYPE = "actor-critic-completion";
 const STATUS_KEY = "actor-critic";
 
 export const LOOP_OUTCOMES = ["finished", "inconclusive", "error", "max_iterations"] as const;
+
+// Guards the re-review loop used when clarifications arrive mid-turn. Each extra
+// pass only happens when new input was actually accepted during the previous one.
+const MAX_DEFERRED_REVIEW_PASSES = 4;
 export type LoopOutcome = (typeof LOOP_OUTCOMES)[number];
 
 export function isLoopOutcome(value: unknown): value is LoopOutcome {
@@ -285,10 +289,15 @@ export function createActorCriticExtension(
 		let lastError: string | undefined;
 		let transientInitialTask: TransientTask | undefined;
 		let pendingClarifications: CriticClarification[] = [];
+		// Incremented whenever an in-flight operation is invalidated (disable,
+		// session reset, shutdown). A Critic turn compares the value it captured
+		// on entry so a stale result can never schedule Actor or emit messages.
+		let operationGeneration = 0;
 		let pendingFollowUpToActor: PendingActorFollowUp | undefined;
 		let expectingExtensionFollowUpCount = 0;
 
 		function resetLoopTransientState(): void {
+			operationGeneration += 1;
 			loopActive = false;
 			iterationCount = 0;
 			iterationStartLeafId = null;
@@ -341,6 +350,15 @@ export function createActorCriticExtension(
 
 			refreshConfig(ctx, notifyWarnings);
 			updateStatusUi(ctx);
+		}
+
+		/**
+		 * True when the operation captured at `generation` is still the live one:
+		 * the plugin is enabled and nothing has reset the loop since (disable,
+		 * re-enable, hydrate, shutdown). Stale results must be dropped silently.
+		 */
+		function isOperationCurrent(generation: number): boolean {
+			return config.enabled && loopActive && generation === operationGeneration;
 		}
 
 		function persistState(): void {
@@ -697,7 +715,12 @@ export function createActorCriticExtension(
 			// Mid-task user clarifications: route exclusively to Critic when configured
 			if (loopActive && event.source !== "extension") {
 				if (config.midTaskInputTarget === "critic") {
-					if (critic.isRunning) {
+					// Only steer once the prompt is actually in flight. A clarification
+					// that arrives while the Critic is still initializing (or has not
+					// dispatched its prompt yet) must be queued so the review loop can
+					// fold it into the request; steering then would merely queue it
+					// alongside the prompt and it could be silently lost.
+					if (critic.canSteer) {
 						const formatted = formatClarificationMessage(config.prompts, event.text);
 						await critic.steer(formatted, event.images);
 					} else {
@@ -718,6 +741,7 @@ export function createActorCriticExtension(
 			// Starting a new Actor-Critic task cycle from idle
 			loopActive = true;
 			iterationCount = 0;
+			const operationGenerationAtStart = operationGeneration;
 
 			if (config.formulateTaskWithCritic) {
 				const includeInstruction = !critic.hasStartedDialog;
@@ -755,6 +779,15 @@ export function createActorCriticExtension(
 					if (ctx.hasUI) {
 						ctx.ui.setWorkingMessage();
 					}
+				}
+
+				// The plugin may have been disabled (or the session reset) while the
+				// Critic was initializing or thinking. Such a result is stale: do
+				// not report it, deliver messages, or schedule Actor.
+				if (!isOperationCurrent(operationGenerationAtStart)) {
+					resetLoopTransientState();
+					updateStatusUi(ctx);
+					return { action: "handled" };
 				}
 
 				if (decision.kind === "aborted_or_error" || decision.kind === "inconclusive") {
@@ -863,51 +896,84 @@ export function createActorCriticExtension(
 			pendingClarifications = [];
 
 			const isCriticFirstDialog = !critic.hasStartedDialog;
-			const mergedClarifications: CriticClarification[] =
-				!isCriticFirstDialog && consumedTask !== undefined
-					? [
-							{
-								text: consumedTask.text,
-								images: consumedTask.images,
-							},
-							...consumedClarifications,
-						]
-					: consumedClarifications;
+			const reviewOperationGeneration = operationGeneration;
 
-			const reviewPayload = buildCriticReviewPrompt({
-				prompts: config.prompts,
-				squashedOutput,
-				initialTask: isCriticFirstDialog ? consumedTask?.text : undefined,
-				initialImages: isCriticFirstDialog ? consumedTask?.images : undefined,
-				includeCriticTask: isCriticFirstDialog,
-				clarifications: mergedClarifications,
-				criticLanguage: config.criticLanguage,
-				actorLanguage: config.actorLanguage,
-			});
+			// Clarifications accepted while a Critic turn is in flight were not part
+			// of the prompt it answered. Loop until one review turn runs with an empty
+			// deferral set, so every accepted clarification reaches the Critic before
+			// its decision is treated as final. The bound only guards against a
+			// pathological input flood; it is not a normal code path.
+			let deferredFromInFlight: CriticClarification[] = [];
+			let decision: Awaited<ReturnType<CriticRunner["runTurn"]>> | undefined;
+			for (let attempt = 0; attempt <= MAX_DEFERRED_REVIEW_PASSES; attempt += 1) {
+				const mergedClarifications: CriticClarification[] =
+					!isCriticFirstDialog && consumedTask !== undefined
+						? [
+								{
+									text: consumedTask.text,
+									images: consumedTask.images,
+								},
+								...consumedClarifications,
+								...deferredFromInFlight,
+							]
+						: [...consumedClarifications, ...deferredFromInFlight];
 
-			updateStatusUi(ctx, "Critic reviewing");
-			if (ctx.hasUI) {
-				ctx.ui.setWorkingMessage("Critic reviewing...");
+				const reviewPayload = buildCriticReviewPrompt({
+					prompts: config.prompts,
+					squashedOutput,
+					initialTask: isCriticFirstDialog ? consumedTask?.text : undefined,
+					initialImages: isCriticFirstDialog ? consumedTask?.images : undefined,
+					includeCriticTask: isCriticFirstDialog,
+					clarifications: mergedClarifications,
+					criticLanguage: config.criticLanguage,
+					actorLanguage: config.actorLanguage,
+				});
+
+				updateStatusUi(ctx, "Critic reviewing");
+				if (ctx.hasUI) {
+					ctx.ui.setWorkingMessage("Critic reviewing...");
+				}
+
+				try {
+					decision = await critic.runTurn(
+						ctx,
+						config,
+						reviewPayload.text,
+						reviewPayload.images,
+						(usage) => pi.appendUsage(usage),
+					);
+				} catch (error) {
+					decision = {
+						kind: "aborted_or_error",
+						reason: error instanceof Error ? error.message : String(error),
+					};
+				} finally {
+					if (ctx.hasUI) {
+						ctx.ui.setWorkingMessage();
+					}
+				}
+
+				// Stale result (disabled or reset while the Critic ran): drop silently.
+				if (!isOperationCurrent(reviewOperationGeneration)) {
+					resetLoopTransientState();
+					updateStatusUi(ctx);
+					return undefined;
+				}
+
+				deferredFromInFlight = pendingClarifications;
+				pendingClarifications = [];
+				const canContinue =
+					decision.kind === "finished" ||
+					(decision.kind === "followup" && deferredFromInFlight.length > 0);
+				if (deferredFromInFlight.length === 0 || !canContinue) {
+					break;
+				}
 			}
 
-			let decision: Awaited<ReturnType<CriticRunner["runTurn"]>>;
-			try {
-				decision = await critic.runTurn(
-					ctx,
-					config,
-					reviewPayload.text,
-					reviewPayload.images,
-					(usage) => pi.appendUsage(usage),
-				);
-			} catch (error) {
-				decision = {
-					kind: "aborted_or_error",
-					reason: error instanceof Error ? error.message : String(error),
-				};
-			} finally {
-				if (ctx.hasUI) {
-					ctx.ui.setWorkingMessage();
-				}
+			if (decision === undefined) {
+				resetLoopTransientState();
+				updateStatusUi(ctx);
+				return undefined;
 			}
 
 			if (decision.kind === "aborted_or_error" || decision.kind === "inconclusive") {

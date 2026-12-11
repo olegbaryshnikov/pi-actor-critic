@@ -191,12 +191,14 @@ Git hooks (`husky` + `lint-staged`) automatically run Biome formatting/linting a
 | `LIVE_API_KEY` | fallback | API key given directly, used when no key file is set. |
 | `LIVE_MAX_IN_FLIGHT` | no | Max concurrent upstream requests (default `1`, must be ≥ 1). |
 | `LIVE_PROVIDER_ID` | no | Local provider id written into the throwaway `models.json` (default `live`). |
-| `LIVE_API` | no | Wire API used by pi (default `openai-completions`). |
+| `LIVE_API` | no | Wire API used by pi. Only `openai-completions` is supported (the default); any other value is rejected before any request is made. |
 | `LIVE_SCENARIO` | no | Comma-separated scenario id filter (`01`, `03,07`, …). |
 
 The key is read once at startup, immediately removed from `process.env`, and held in memory only for the run; it is never accepted as a CLI argument (so it cannot leak via process listings or shell history) and is never propagated to the spawned `pi` child processes. No key is ever written to disk, logged, or embedded in report output. If no key is supplied, the suite exits without making requests.
 
 The runner starts an in-process loopback proxy in front of the upstream endpoint that (a) enforces the configured concurrency ceiling (one in-flight request by default), (b) records Actor vs. Critic role attribution and tool calls per request, and (c) asserts on the captured wire messages. Each scenario drives the **real installed `pi` CLI** with the extension loaded in either `-p` print mode or `--mode rpc`, inside a throwaway fixture directory, and then independently re-verifies the produced files in a Node subprocess (never trusting the model's own claim of success).
+
+- `LIVE_SCENARIO` accepts exact scenario ids or the documented two-digit aliases (`01`, `03,07`). Unknown ids, partial/ambiguous substrings, and selections that resolve to nothing are rejected before the proxy starts, so a typo can never be reported as a successful 0/0 run.
 
 Scenarios cover: basic verified completion under the default English configuration, controlled-defect repair via `submit_followup`, an **explicit localization test** (Actor English / Critic Russian via `--actor-language` / `--critic-language`), mid-task `steer` clarification routed only to the Critic in RPC mode, persistent sessions reopened with `--continue`, the `--max-iterations` cap, and `--followup-framing critique` (`# Agent critique` header delivered while the review note stays out of Actor context).
 

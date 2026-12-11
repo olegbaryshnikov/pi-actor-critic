@@ -12,6 +12,7 @@ import { type IncomingMessage, type Server, type ServerResponse, createServer } 
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 // -----------------------------------------------------------------------------
 // Live verification configuration (all provider-specific values are supplied
@@ -38,6 +39,7 @@ const ENV_SCENARIO = "LIVE_SCENARIO";
 
 const DEFAULT_PROVIDER_ID = "live";
 const DEFAULT_API = "openai-completions";
+const SUPPORTED_WIRE_API = DEFAULT_API;
 const DEFAULT_MAX_IN_FLIGHT = 1;
 const REQUEST_SETTLE_COOLDOWN_MS = 350;
 const UPSTREAM_REQUEST_TIMEOUT_MS = 90_000;
@@ -73,7 +75,17 @@ function loadLiveConfig(): LiveConfig {
 	const apiBaseUrl = requireEnv(ENV_API_BASE_URL).replace(/\/+$/, "");
 	const modelId = requireEnv(ENV_MODEL_ID);
 	const providerId = process.env[ENV_PROVIDER_ID]?.trim() || DEFAULT_PROVIDER_ID;
-	const api = process.env[ENV_API]?.trim() || DEFAULT_API;
+
+	// The proxy only implements the /chat/completions request and streaming
+	// response format, so only this wire API is supported. Anything else is
+	// rejected up front instead of failing obscurely mid-run.
+	const rawApi = process.env[ENV_API]?.trim();
+	const api = rawApi === undefined || rawApi.length === 0 ? DEFAULT_API : rawApi;
+	if (api !== SUPPORTED_WIRE_API) {
+		throw new Error(
+			`Unsupported ${ENV_API} ("${api}"): this harness only implements the "${SUPPORTED_WIRE_API}" protocol.`,
+		);
+	}
 
 	const rawMax = process.env[ENV_MAX_IN_FLIGHT]?.trim();
 	const maxInFlight =
@@ -213,7 +225,104 @@ function extractWireMessageText(content: unknown): string {
 	return "";
 }
 
-class ConcurrencyGate {
+// -----------------------------------------------------------------------------
+// Scenario selection
+//
+// A selection token must be either an exact full scenario id, or the documented
+// two-digit numeric alias (01 ... 07). Substring matching is deliberately not
+// supported: it silently matched nothing (reporting a misleading 0/0 pass) or
+// matched several scenarios unexpectedly.
+// -----------------------------------------------------------------------------
+export const SCENARIO_IDS = [
+	"01-basic-completion",
+	"02-controlled-defect-repair",
+	"03-formulate-mixed-lang",
+	"04-mid-task-clarification",
+	"05-persistent-session-reopen",
+	"06-max-iterations-cap",
+	"07-critique-framing",
+] as const;
+
+export type ScenarioId = (typeof SCENARIO_IDS)[number];
+
+const SCENARIO_ALIASES: Readonly<Record<string, ScenarioId>> = Object.fromEntries(
+	SCENARIO_IDS.map((id) => [id.slice(0, 2), id]),
+) as Readonly<Record<string, ScenarioId>>;
+
+export interface ScenarioSelection {
+	/** Exact scenario ids to run; empty means "run every scenario". */
+	readonly tokens: readonly ScenarioId[];
+	/** Canonical ids selected, or all ids when no filter was supplied. */
+	readonly ids: readonly ScenarioId[];
+}
+
+/**
+ * Resolve `LIVE_SCENARIO` into exact scenario ids.
+ *
+ * Throws for unknown tokens, ambiguous/non-canonical tokens, and for a
+ * selection that resolves to no scenarios, so a typo can never be reported as
+ * a successful run.
+ */
+export function resolveScenarioSelection(raw: string | undefined): ScenarioSelection {
+	const trimmed = raw?.trim() ?? "";
+	if (trimmed.length === 0) {
+		return { tokens: [], ids: SCENARIO_IDS };
+	}
+
+	const parts = trimmed
+		.split(",")
+		.map((part) => part.trim())
+		.filter((part) => part.length > 0);
+
+	if (parts.length === 0) {
+		throw new Error(
+			`Invalid ${ENV_SCENARIO} ("${trimmed}"): expected a comma-separated list of scenario ids or aliases (${SCENARIO_IDS.map((id) => id.slice(0, 2)).join(", ")}).`,
+		);
+	}
+
+	const resolved: ScenarioId[] = [];
+	for (const part of parts) {
+		const exact = SCENARIO_IDS.find((id) => id === part);
+		if (exact !== undefined) {
+			if (!resolved.includes(exact)) {
+				resolved.push(exact);
+			}
+			continue;
+		}
+
+		const aliasValue = SCENARIO_ALIASES[part];
+		if (aliasValue !== undefined) {
+			if (!resolved.includes(aliasValue)) {
+				resolved.push(aliasValue);
+			}
+			continue;
+		}
+
+		const partialMatches = SCENARIO_IDS.filter((id) => id.includes(part));
+		if (partialMatches.length > 1) {
+			throw new Error(
+				`Invalid ${ENV_SCENARIO} entry "${part}": ambiguous, matches ${partialMatches.join(", ")}. Use an exact scenario id or its numeric alias.`,
+			);
+		}
+		const singleMatch = partialMatches.length === 1 ? partialMatches[0] : undefined;
+		if (singleMatch !== undefined) {
+			throw new Error(
+				`Invalid ${ENV_SCENARIO} entry "${part}": not an exact scenario id. Did you mean "${singleMatch}" (alias "${singleMatch.slice(0, 2)}")?`,
+			);
+		}
+		throw new Error(
+			`Invalid ${ENV_SCENARIO} entry "${part}": unknown scenario. Known scenarios: ${SCENARIO_IDS.join(", ")}.`,
+		);
+	}
+
+	if (resolved.length === 0) {
+		throw new Error(`Invalid ${ENV_SCENARIO} ("${trimmed}"): selection resolved to no scenarios.`);
+	}
+
+	return { tokens: resolved, ids: resolved };
+}
+
+export class ConcurrencyGate {
 	readonly #limit: number;
 	#active = 0;
 	readonly #waiters: Array<() => void> = [];
@@ -268,8 +377,14 @@ class ConcurrencyGate {
 	}
 
 	public async waitUntilIdle(): Promise<void> {
-		const release = await this.acquire();
-		release();
+		// Wait for truly zero active requests. Acquiring a free slot and
+		// releasing it would return immediately while other requests are
+		// still in flight (the bug this replaces).
+		while (this.#active > 0) {
+			await new Promise<void>((resolveWaiter) => {
+				this.#waiters.push(resolveWaiter);
+			});
+		}
 	}
 }
 
@@ -289,7 +404,9 @@ class RecordingProxy {
 	#criticTurnIndex = 0;
 	#firedCriticTurns = new Set<number>();
 	#hooks: ScenarioProxyHooks = { maxRequests: 25 };
-	#activeAbort: AbortController | undefined;
+	// One controller per in-flight upstream request: with maxInFlight > 1
+	// several requests can be active at once and all must be cancellable.
+	readonly #activeAborts = new Set<AbortController>();
 
 	public constructor(apiKey: string, sanitize: (text: string) => string, maxInFlight: number) {
 		this.#apiKey = apiKey;
@@ -323,8 +440,8 @@ class RecordingProxy {
 	}
 
 	public async abortActiveAndSettle(): Promise<void> {
-		if (this.#activeAbort !== undefined) {
-			this.#activeAbort.abort();
+		for (const controller of [...this.#activeAborts]) {
+			controller.abort();
 		}
 		await this.#gate.waitUntilIdle();
 	}
@@ -481,7 +598,7 @@ class RecordingProxy {
 		const maxAttempts = 3;
 		for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
 			const controller = new AbortController();
-			this.#activeAbort = controller;
+			this.#activeAborts.add(controller);
 			const timer = setTimeout(() => controller.abort(), UPSTREAM_REQUEST_TIMEOUT_MS);
 			const onClientClose = (): void => {
 				if (!clientReq.complete) {
@@ -509,9 +626,7 @@ class RecordingProxy {
 			} finally {
 				clearTimeout(timer);
 				clientReq.removeListener("aborted", onClientClose);
-				if (this.#activeAbort === controller) {
-					this.#activeAbort = undefined;
-				}
+				this.#activeAborts.delete(controller);
 			}
 
 			const retryable = status === 429 || status >= 500;
@@ -1050,24 +1165,10 @@ async function main(): Promise<void> {
 	const results: ScenarioEvidence[] = [];
 	let globalMaxInFlight = 0;
 
-	const KNOWN_SCENARIO_IDS = new Set([
-		"01-basic-completion",
-		"02-controlled-defect-repair",
-		"03-formulate-mixed-lang",
-		"04-mid-task-clarification",
-		"05-persistent-session-reopen",
-		"06-max-iterations-cap",
-		"07-critique-framing",
-	]);
-	const filterTokens =
-		scenarioFilter !== undefined && scenarioFilter.length > 0
-			? scenarioFilter
-					.split(",")
-					.map((s) => s.trim())
-					.filter((s) => s.length > 0)
-			: [];
-	const shouldRun = (id: string): boolean =>
-		filterTokens.length === 0 || filterTokens.some((tok) => id.includes(tok));
+	const selection = resolveScenarioSelection(scenarioFilter);
+	const filterTokens = selection.tokens;
+	const shouldRun = (id: ScenarioId): boolean =>
+		filterTokens.length === 0 || filterTokens.includes(id);
 
 	try {
 		// =========================================================================
@@ -2201,7 +2302,7 @@ async function main(): Promise<void> {
 			if (Array.isArray(existing.scenarios)) {
 				const byId = new Map<string, ScenarioEvidence>();
 				for (const s of existing.scenarios) {
-					if (KNOWN_SCENARIO_IDS.has(s.id)) {
+					if ((SCENARIO_IDS as readonly string[]).includes(s.id)) {
 						byId.set(s.id, s);
 					}
 				}
@@ -2270,4 +2371,10 @@ async function main(): Promise<void> {
 	}
 }
 
-void main();
+// Only start a live run when executed directly; importing this module from
+// deterministic tests must not open sockets or touch provider credentials.
+const isDirectExecution =
+	process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isDirectExecution) {
+	void main();
+}

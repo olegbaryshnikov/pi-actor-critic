@@ -36,6 +36,65 @@ import {
 	createActorCriticExtension,
 } from "../src/index.ts";
 
+// -----------------------------------------------------------------------------
+// Lifecycle barrier: park a Critic session initialization on an explicit gate.
+// Critic sessions are the only ones that register the custom handoff tools, so
+// the wrapper can identify them without touching plugin internals. Deterministic
+// (no sleeps, no polling); unused gates are inert.
+// -----------------------------------------------------------------------------
+interface InitGate {
+	readonly waitUntilEntered: () => Promise<void>;
+	readonly release: () => void;
+	active: boolean;
+}
+
+const activeInitGates: Array<InitGate & { entered: () => void; park: Promise<void> }> = [];
+
+vi.mock("@earendil-works/pi-coding-agent", async (importOriginal) => {
+	const actual = await importOriginal<Record<string, unknown>>();
+	const realCreate = actual["createAgentSession"] as (
+		options: Record<string, unknown>,
+	) => Promise<unknown>;
+	return {
+		...actual,
+		createAgentSession: async (options: Record<string, unknown>) => {
+			const customTools = options["customTools"] as unknown[] | undefined;
+			const isCriticSession = Array.isArray(customTools) && customTools.length > 0;
+			const gate = isCriticSession ? activeInitGates.find((g) => g.active) : undefined;
+			if (gate !== undefined) {
+				gate.entered();
+				await gate.park;
+			}
+			return realCreate(options);
+		},
+	};
+});
+
+function createInitGate(): InitGate {
+	let releaseFn: (() => void) | undefined;
+	let enteredFn: (() => void) | undefined;
+	const park = new Promise<void>((resolvePark) => {
+		releaseFn = resolvePark;
+	});
+	const entered = new Promise<void>((resolveEntered) => {
+		enteredFn = resolveEntered;
+	});
+	const gate = {
+		active: true,
+		park,
+		waitUntilEntered: async () => entered,
+		release: () => {
+			gate.active = false;
+			releaseFn?.();
+		},
+		entered: () => {
+			enteredFn?.();
+		},
+	};
+	activeInitGates.push(gate);
+	return gate;
+}
+
 function getCompletionMessages(session: AgentSession): string[] {
 	return session.sessionManager
 		.getEntries()
@@ -2486,5 +2545,116 @@ export default function (pi: ExtensionAPI): void {
 		expect(capturedSystemPrompt).toMatch(/Never call submit_followup/i);
 		expect(capturedSystemPrompt).toMatch(/call finish_task immediately/i);
 		expect(capturedSystemPrompt).toMatch(/verify target files and checks directly/i);
+	});
+
+	it("disabling during Critic initialization cancels the turn and never schedules Actor (formulate path)", async () => {
+		const harness = await createHarness({ config: { formulateTaskWithCritic: true } });
+		const gate = createInitGate();
+
+		let actorCalls = 0;
+		harness.actorFaux.setResponses([
+			() => {
+				actorCalls += 1;
+				return fauxAssistantMessage("MUST NOT RUN AFTER CANCEL.");
+			},
+		]);
+		// Initialization is gated, so the scripted answer must never be requested.
+		harness.criticFaux.setResponses([
+			fauxAssistantMessage([
+				fauxToolCall(SUBMIT_FOLLOWUP_TOOL_NAME, { prompt: "Stale follow-up" }),
+			]),
+		]);
+
+		// Start the operation; it parks inside #ensureSession.
+		const pending = harness.session.prompt("Task while Critic initializes.");
+		await gate.waitUntilEntered();
+
+		// Switch off *while initializing*, then let initialization finish.
+		await harness.session.prompt("/actor-critic off");
+		gate.release();
+		await pending;
+
+		expect(actorCalls).toBe(0);
+		expect(getReviewEntries(harness.session)).toEqual([]);
+		expect(getCompletionMessages(harness.session)).toEqual([]);
+	});
+
+	it("does not revive a cancelled operation when re-enabled before it settles", async () => {
+		const harness = await createHarness({ config: { formulateTaskWithCritic: true } });
+		const gate = createInitGate();
+
+		let actorCalls = 0;
+		harness.actorFaux.setResponses([
+			() => {
+				actorCalls += 1;
+				return fauxAssistantMessage("MUST NOT RUN AFTER CANCEL.");
+			},
+		]);
+		harness.criticFaux.setResponses([fauxAssistantMessage("Stale Critic answer.")]);
+
+		const pending = harness.session.prompt("Task while Critic initializes.");
+		await gate.waitUntilEntered();
+
+		// off -> on before the parked operation resumes: the old attempt stays dead.
+		await harness.session.prompt("/actor-critic off");
+		await harness.session.prompt("/actor-critic on");
+		gate.release();
+		await pending;
+
+		expect(actorCalls).toBe(0);
+		expect(getReviewEntries(harness.session)).toEqual([]);
+		expect(getCompletionMessages(harness.session)).toEqual([]);
+	});
+
+	it("delivers a clarification that arrives during Critic initialization before its decision is final", async () => {
+		const harness = await createHarness();
+		const actorPromptsSeen: string[][] = [];
+		const criticPromptsSeen: string[][] = [];
+		const gate = createInitGate();
+
+		const task = "Create calc.mjs exporting add(a, b).";
+		harness.actorFaux.setResponses([
+			(context) => {
+				actorPromptsSeen.push(getUserMessages(context));
+				writeFileSync(
+					join(harness.cwd, "calc.mjs"),
+					"export function add(a, b) { return a + b; }\n",
+				);
+				return fauxAssistantMessage("Implemented add(a, b).");
+			},
+		]);
+
+		// Review turn 1 parks inside initialization. The late clarification must
+		// still be part of a later Critic turn before finish_task is honoured.
+		harness.criticFaux.setResponses([
+			() =>
+				fauxAssistantMessage([
+					fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Premature finish." }),
+				]),
+			(context) => {
+				criticPromptsSeen.push(getUserMessages(context));
+				return fauxAssistantMessage([
+					fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Finished after clarification." }),
+				]);
+			},
+		]);
+
+		const pending = harness.session.prompt(task);
+		await gate.waitUntilEntered();
+
+		// Additional requirement arrives while the Critic is initializing.
+		await harness.session.prompt("Additional requirement: also export subtract(a, b).");
+		gate.release();
+		await pending;
+
+		// The additional requirement reached the Critic, not the Actor.
+		const criticSawRequirement = criticPromptsSeen.some((messages) =>
+			messages.some((text) => text.includes("also export subtract")),
+		);
+		expect(criticSawRequirement).toBe(true);
+
+		// The Actor was never scheduled a second turn for the clarification.
+		expect(actorPromptsSeen).toHaveLength(1);
+		expect(getCompletionMessages(harness.session)).toEqual(["Finished after clarification."]);
 	});
 });

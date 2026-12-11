@@ -174,6 +174,7 @@ export class CriticRunner {
 	#restoredSessionFile: string | undefined;
 	#hasStartedDialog = false;
 	#isRunningTurn = false;
+	#promptDispatched = false;
 	#abortRequestedInTurn = false;
 	#handoffCallsInTurn: RecordedHandoff[] = [];
 
@@ -186,8 +187,23 @@ export class CriticRunner {
 		return this.#hasStartedDialog;
 	}
 
+	/**
+	 * True while a Critic turn is accepted but not yet settled: this includes
+	 * session initialization (`#ensureSession`), which can take a noticeable
+	 * amount of time. Callers must treat an initializing turn as running so
+	 * that aborts and steering are not silently dropped.
+	 */
 	public get isRunning(): boolean {
 		return this.#isRunningTurn;
+	}
+
+	/**
+	 * True only once the prompt has actually been handed to the session.
+	 * Steering before that point would queue alongside the prompt instead of
+	 * becoming part of the request, so callers must queue it themselves.
+	 */
+	public get canSteer(): boolean {
+		return this.#isRunningTurn && this.#promptDispatched;
 	}
 
 	public get sessionFile(): string | undefined {
@@ -207,7 +223,7 @@ export class CriticRunner {
 	}
 
 	public async steer(text: string, images?: readonly ImageContent[] | undefined): Promise<boolean> {
-		if (this.#session === undefined || !this.#isRunningTurn) {
+		if (this.#session === undefined || !this.canSteer) {
 			return false;
 		}
 		await this.#session.steer(text, images !== undefined ? [...images] : undefined, {
@@ -216,6 +232,11 @@ export class CriticRunner {
 		return true;
 	}
 
+	/**
+	 * Cancel the current turn, including a turn that is still initializing its
+	 * session. The flag is checked again after initialization completes, so an
+	 * abort during `#ensureSession` prevents the prompt from ever being sent.
+	 */
 	public async abort(): Promise<void> {
 		if (this.#isRunningTurn) {
 			this.#abortRequestedInTurn = true;
@@ -233,6 +254,7 @@ export class CriticRunner {
 		this.#restoredSessionFile = undefined;
 		this.#hasStartedDialog = false;
 		this.#isRunningTurn = false;
+		this.#promptDispatched = false;
 		this.#abortRequestedInTurn = false;
 		this.#handoffCallsInTurn = [];
 	}
@@ -455,20 +477,32 @@ export class CriticRunner {
 		images: readonly ImageContent[],
 		onUsage?: ((record: UsageRecord) => void) | undefined,
 	): Promise<CriticDecision> {
+		// Claim the turn BEFORE initialization: the Critic must count as running
+		// while its session/resources load, otherwise `/actor-critic off` and
+		// mid-task clarifications arriving in that window are misrouted.
+		this.#abortRequestedInTurn = false;
+		this.#handoffCallsInTurn = [];
+		this.#promptDispatched = false;
+		this.#isRunningTurn = true;
+
 		let session: AgentSession;
 		try {
 			session = await this.#ensureSession(ctx, config);
 		} catch (error) {
+			this.#isRunningTurn = false;
 			return {
 				kind: "aborted_or_error",
 				reason: error instanceof Error ? error.message : String(error),
 			};
 		}
 
+		// An abort that arrived while initializing must win: never send the prompt.
+		if (this.#abortRequestedInTurn) {
+			this.#isRunningTurn = false;
+			return { kind: "aborted_or_error", reason: "Critic turn was aborted." };
+		}
+
 		const startIndex = session.messages.length;
-		this.#abortRequestedInTurn = false;
-		this.#handoffCallsInTurn = [];
-		this.#isRunningTurn = true;
 
 		const unsubscribe = session.subscribe((event) => {
 			if (
@@ -486,6 +520,7 @@ export class CriticRunner {
 			}
 		});
 
+		this.#promptDispatched = true;
 		try {
 			await session.prompt(promptText, {
 				expandPromptTemplates: false,
@@ -502,6 +537,7 @@ export class CriticRunner {
 			};
 		} finally {
 			unsubscribe();
+			this.#promptDispatched = false;
 			this.#isRunningTurn = false;
 		}
 
