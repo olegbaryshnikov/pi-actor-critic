@@ -13,6 +13,15 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+	LIVE_RETRY_LIMITS,
+	type RetryAttemptRecord,
+	type RetryLimits,
+	type RetryOutcomeKind,
+	SCENARIO_DEADLINE_MS,
+	abortableSleep,
+	executeWithRetries,
+} from "./live-retry.ts";
 
 // -----------------------------------------------------------------------------
 // Live verification configuration (all provider-specific values are supplied
@@ -42,7 +51,18 @@ const DEFAULT_API = "openai-completions";
 const SUPPORTED_WIRE_API = DEFAULT_API;
 const DEFAULT_MAX_IN_FLIGHT = 1;
 const REQUEST_SETTLE_COOLDOWN_MS = 350;
+// Upper bound for a single upstream attempt. Retries are only for *responses*
+// (429/502/503/504); a timeout is inconclusive and is never replayed. The
+// per-attempt timeout and the scenario deadline are both derived from the same
+// budget so they cannot disagree.
 const UPSTREAM_REQUEST_TIMEOUT_MS = 90_000;
+// Child pi processes get the full scenario budget plus a teardown margin, so a
+// retried request can never be killed by a shorter outer timeout.
+const CHILD_PROCESS_TIMEOUT_MS = SCENARIO_DEADLINE_MS + 30_000;
+// Hard ceiling on real upstream attempts per scenario (retries included).
+// Scenarios need 9-17 logical requests in practice; this bounds retry
+// amplification without truncating normal runs.
+const SCENARIO_MAX_ATTEMPTS = 40;
 
 interface LiveConfig {
 	readonly apiBaseUrl: string;
@@ -163,7 +183,13 @@ interface ScenarioEvidence {
 	readonly actorToolsUsed: readonly string[];
 	readonly criticToolsUsed: readonly string[];
 	readonly assertions: readonly AssertionRecord[];
-	readonly outcome: "passed" | "failed" | "inconclusive";
+	readonly outcome: "passed" | "failed" | "inconclusive" | "provider_blocked";
+	/** Real upstream attempts consumed, retries included. */
+	readonly attemptsUsed?: number | undefined;
+	/** Sanitized per-attempt status, retry delay, and stop reason. */
+	readonly retryLog?: readonly RetryAttemptRecord[] | undefined;
+	/** Provider/transport classification when the run could not be completed. */
+	readonly budgetOutcome?: RetryOutcomeKind | undefined;
 	readonly notes?: string | undefined;
 	readonly requests: readonly RecordedRequest[];
 }
@@ -403,7 +429,16 @@ class RecordingProxy {
 	#lastRole: "actor" | "critic" | undefined;
 	#criticTurnIndex = 0;
 	#firedCriticTurns = new Set<number>();
-	#hooks: ScenarioProxyHooks = { maxRequests: 25 };
+	#hooks: ScenarioProxyHooks = { maxRequests: SCENARIO_MAX_ATTEMPTS };
+	// Absolute wall-clock budget for the current scenario, covering request
+	// execution and every retry wait.
+	#scenarioDeadlineAt = Date.now() + SCENARIO_DEADLINE_MS;
+	// Real upstream attempts (429s included) consumed by the current scenario.
+	#consumedAttempts = 0;
+	#attemptLog: RetryAttemptRecord[] = [];
+	// Set once the provider exhausts its budget or a transport outcome is
+	// inconclusive; the scenario then cannot be reported as passing.
+	#budgetOutcome: RetryOutcomeKind | undefined;
 	// One controller per in-flight upstream request: with maxInFlight > 1
 	// several requests can be active at once and all must be cancellable.
 	readonly #activeAborts = new Set<AbortController>();
@@ -430,7 +465,26 @@ class RecordingProxy {
 		return this.#scenarioRequests;
 	}
 
+	/** Real upstream attempts used, including retried 429/5xx responses. */
+	public get consumedAttempts(): number {
+		return this.#consumedAttempts;
+	}
+
+	/** Sanitized retry evidence for the current scenario. */
+	public get attemptLog(): readonly RetryAttemptRecord[] {
+		return this.#attemptLog;
+	}
+
+	/** Non-undefined when the scenario cannot pass for provider/transport reasons. */
+	public get budgetOutcome(): RetryOutcomeKind | undefined {
+		return this.#budgetOutcome;
+	}
+
 	public beginScenario(hooks: ScenarioProxyHooks): void {
+		this.#scenarioDeadlineAt = Date.now() + SCENARIO_DEADLINE_MS;
+		this.#consumedAttempts = 0;
+		this.#attemptLog = [];
+		this.#budgetOutcome = undefined;
 		this.#scenarioRequests = [];
 		this.#lastRole = undefined;
 		this.#criticTurnIndex = 0;
@@ -492,13 +546,26 @@ class RecordingProxy {
 		const startMs = Date.now();
 
 		try {
-			if (this.#scenarioRequests.length >= this.#hooks.maxRequests) {
+			// Real upstream attempts (including retried 429s) count against the
+			// scenario request budget, so retries can never hide extra traffic.
+			if (this.#consumedAttempts >= this.#hooks.maxRequests) {
+				this.#budgetOutcome = this.#budgetOutcome ?? "provider_blocked";
 				res.writeHead(429, { "Content-Type": "application/json", "x-should-retry": "false" });
 				res.end(
 					JSON.stringify({
 						error: {
-							message: `Scenario request limit (${String(this.#hooks.maxRequests)}) reached.`,
+							message: `Scenario request budget (${String(this.#hooks.maxRequests)} upstream attempts) exhausted.`,
 						},
+					}),
+				);
+				return;
+			}
+			if (Date.now() >= this.#scenarioDeadlineAt) {
+				this.#budgetOutcome = this.#budgetOutcome ?? "provider_blocked";
+				res.writeHead(504, { "Content-Type": "application/json", "x-should-retry": "false" });
+				res.end(
+					JSON.stringify({
+						error: { message: "Scenario deadline reached before this request." },
 					}),
 				);
 				return;
@@ -591,56 +658,127 @@ class RecordingProxy {
 		}
 	}
 
+	/**
+	 * Forward one logical request upstream under the single bounded retry
+	 * policy (see `live-retry.ts`). Pi's own agent/provider retries are disabled
+	 * for live runs, so an attempt here maps 1:1 to a real upstream request.
+	 */
 	async #forwardWithBoundedRetry(
 		rawBody: string,
 		clientReq: IncomingMessage,
-	): Promise<{ status: number; contentType: string; rawResponseText: string }> {
-		const maxAttempts = 3;
-		for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-			const controller = new AbortController();
-			this.#activeAborts.add(controller);
-			const timer = setTimeout(() => controller.abort(), UPSTREAM_REQUEST_TIMEOUT_MS);
-			const onClientClose = (): void => {
-				if (!clientReq.complete) {
-					controller.abort();
+	): Promise<{
+		status: number;
+		contentType: string;
+		rawResponseText: string;
+		kind: RetryOutcomeKind;
+		stopReason: string;
+		attempts: readonly RetryAttemptRecord[];
+		transportInconclusive: boolean;
+	}> {
+		let lastStatus = 502;
+		let lastContentType = "application/json";
+		let lastBody = "";
+
+		const result = await executeWithRetries({
+			send: async () => {
+				const controller = new AbortController();
+				this.#activeAborts.add(controller);
+				const timer = setTimeout(() => controller.abort(), UPSTREAM_REQUEST_TIMEOUT_MS);
+				const onClientClose = (): void => {
+					if (!clientReq.complete) {
+						controller.abort();
+					}
+				};
+				clientReq.once("aborted", onClientClose);
+
+				try {
+					// Any transport failure (timeout, reset, client abort) is reported
+					// without a status; the policy treats it as inconclusive and does
+					// NOT replay it, because remote completion is unknown.
+					const upstreamRes = await fetch(LIVE_CHAT_COMPLETIONS_URL, {
+						method: "POST",
+						headers: {
+							"Content-Type": "application/json",
+							Authorization: `Bearer ${this.#apiKey}`,
+						},
+						body: rawBody,
+						signal: controller.signal,
+					});
+					const body = await upstreamRes.text();
+					lastStatus = upstreamRes.status;
+					lastContentType = upstreamRes.headers.get("content-type") ?? "text/event-stream";
+					lastBody = body;
+					return {
+						status: upstreamRes.status,
+						retryAfterRaw: upstreamRes.headers.get("retry-after"),
+					};
+				} catch (error) {
+					return {
+						status: undefined,
+						transportFailure: error instanceof Error ? error.message : String(error),
+					};
+				} finally {
+					clearTimeout(timer);
+					clientReq.removeListener("aborted", onClientClose);
+					this.#activeAborts.delete(controller);
 				}
-			};
-			clientReq.once("aborted", onClientClose);
+			},
+			now: () => Date.now(),
+			sleep: (ms, signal) => abortableSleep(ms, signal),
+			random: () => Math.random(),
+			limits: {
+				...LIVE_RETRY_LIMITS,
+				deadlineAt: this.#scenarioDeadlineAt,
+			} satisfies RetryLimits,
+		});
 
-			let status = 502;
-			let contentType = "application/json";
-			let rawResponseText = "";
-			try {
-				const upstreamRes = await fetch(LIVE_CHAT_COMPLETIONS_URL, {
-					method: "POST",
-					headers: {
-						"Content-Type": "application/json",
-						Authorization: `Bearer ${this.#apiKey}`,
-					},
-					body: rawBody,
-					signal: controller.signal,
-				});
-				status = upstreamRes.status;
-				contentType = upstreamRes.headers.get("content-type") ?? "text/event-stream";
-				rawResponseText = await upstreamRes.text();
-			} finally {
-				clearTimeout(timer);
-				clientReq.removeListener("aborted", onClientClose);
-				this.#activeAborts.delete(controller);
-			}
-
-			const retryable = status === 429 || status >= 500;
-			if (!retryable || attempt === maxAttempts) {
-				return { status, contentType, rawResponseText };
-			}
-			await sleep(2_000 * attempt);
+		// Count every real upstream attempt (including 429s) against the scenario
+		// request budget, not just the logical requests pi asks for.
+		this.#consumedAttempts += result.attempts.length;
+		this.#attemptLog.push(...result.attempts);
+		if (result.kind === "provider_blocked" || result.kind === "transport_inconclusive") {
+			this.#budgetOutcome = this.#budgetOutcome ?? result.kind;
 		}
+
+		if (result.kind === "transport_inconclusive") {
+			return {
+				status: 502,
+				contentType: "application/json",
+				rawResponseText: JSON.stringify({
+					error: { message: `Transport inconclusive: ${result.stopReason}` },
+				}),
+				kind: result.kind,
+				stopReason: result.stopReason,
+				attempts: result.attempts,
+				transportInconclusive: true,
+			};
+		}
+
+		if (result.kind === "provider_blocked") {
+			return {
+				status: lastStatus >= 200 && lastStatus < 300 ? 502 : lastStatus,
+				contentType: "application/json",
+				rawResponseText: JSON.stringify({
+					error: {
+						message: `Provider blocked: ${result.stopReason}`,
+						attempts: result.attempts.length,
+					},
+				}),
+				kind: result.kind,
+				stopReason: result.stopReason,
+				attempts: result.attempts,
+				transportInconclusive: false,
+			};
+		}
+
 		return {
-			status: 502,
-			contentType: "application/json",
-			rawResponseText: JSON.stringify({
-				error: { message: "Exhausted bounded upstream retries." },
-			}),
+			status: lastStatus,
+			contentType: lastContentType,
+			rawResponseText: lastBody,
+			kind: result.kind,
+			stopReason: result.stopReason,
+			attempts: result.attempts,
+			transportInconclusive: false,
 		};
 	}
 
@@ -804,15 +942,15 @@ function writeAgentDirConfig(agentDir: string, proxyBaseUrl: string): void {
 		compaction: { enabled: false },
 		quietStartup: true,
 		defaultProjectTrust: "always",
+		// Exactly ONE layer retries: the loopback proxy. Pi's agent-level and
+		// provider-level retries are disabled so attempts cannot multiply
+		// (agent retry x proxy retry previously multiplied to six attempts).
 		retry: {
-			enabled: true,
-			maxRetries: 1,
-			baseDelayMs: 2000,
-			maxAgentDelayMs: 10000,
+			enabled: false,
+			maxRetries: 0,
 			provider: {
 				timeoutMs: 90000,
 				maxRetries: 0,
-				maxRetryDelayMs: 20000,
 			},
 		},
 	};
@@ -1076,6 +1214,32 @@ async function runPiRpcMidTaskScenario(params: {
 	};
 }
 
+/**
+ * Decide a scenario's outcome honestly.
+ *
+ * Provider-blocked and transport-inconclusive runs are never reported as
+ * passes, even when individual assertions happen to hold: the run did not
+ * establish a trustworthy functional result. Functional assertion failures stay
+ * `failed` and are never retried.
+ */
+function classifyScenarioOutcome(params: {
+	readonly timedOut: boolean;
+	readonly assertionsPassed: boolean;
+	readonly budgetOutcome: RetryOutcomeKind | undefined;
+	readonly transportInconclusive: boolean;
+}): "passed" | "failed" | "inconclusive" | "provider_blocked" {
+	if (params.transportInconclusive) {
+		return "inconclusive";
+	}
+	if (params.budgetOutcome === "provider_blocked") {
+		return "provider_blocked";
+	}
+	if (params.budgetOutcome === "transport_inconclusive") {
+		return "inconclusive";
+	}
+	return !params.timedOut && params.assertionsPassed ? "passed" : "failed";
+}
+
 function summarizeRolesAndTools(requests: readonly RecordedRequest[]): {
 	roleSequence: ("actor" | "critic")[];
 	transitions: string[];
@@ -1197,7 +1361,7 @@ async function main(): Promise<void> {
 
 			const taskPrompt =
 				"Create clamp.mjs exporting clamp(value, min, max) so `node test.mjs` passes.";
-			proxy.beginScenario({ maxRequests: 16 });
+			proxy.beginScenario({ maxRequests: SCENARIO_MAX_ATTEMPTS });
 
 			const run = await runPiPrintMode({
 				piCliJs,
@@ -1206,7 +1370,7 @@ async function main(): Promise<void> {
 				agentDir,
 				extraArgs: ["--no-session"],
 				prompt: taskPrompt,
-				timeoutMs: 260_000,
+				timeoutMs: CHILD_PROCESS_TIMEOUT_MS,
 				proxy,
 				sanitize,
 			});
@@ -1290,7 +1454,12 @@ async function main(): Promise<void> {
 				`stderr=${JSON.stringify(run.stderr.trim())}`,
 			);
 
-			const allPassed = !run.timedOut && assertions.every((a) => a.passed);
+			const scenarioOutcome = classifyScenarioOutcome({
+				timedOut: run.timedOut,
+				assertionsPassed: assertions.every((a) => a.passed),
+				budgetOutcome: proxy.budgetOutcome,
+				transportInconclusive: proxy.attemptLog.some((a) => a.status === undefined),
+			});
 			results.push({
 				id: "01-basic-completion",
 				title: "Basic coding task with normal completion and visible finish_task summary",
@@ -1304,11 +1473,14 @@ async function main(): Promise<void> {
 				peakInFlightRequests: peak,
 				...summaryStats,
 				assertions,
-				outcome: allPassed ? "passed" : "failed",
+				outcome: scenarioOutcome,
+				attemptsUsed: proxy.consumedAttempts,
+				retryLog: [...proxy.attemptLog],
+				...(proxy.budgetOutcome !== undefined ? { budgetOutcome: proxy.budgetOutcome } : {}),
 				requests,
 			});
 			console.log(
-				`[live] 01-basic-completion -> ${allPassed ? "PASSED" : "FAILED"} (${String(requests.length)} requests)`,
+				`[live] 01-basic-completion -> ${scenarioOutcome.toUpperCase()} (${String(requests.length)} requests, ${String(proxy.consumedAttempts)} upstream attempts)`,
 			);
 		}
 
@@ -1339,7 +1511,7 @@ async function main(): Promise<void> {
 
 			// Unlock independent acceptance suite right before Critic's 1st review request
 			proxy.beginScenario({
-				maxRequests: 24,
+				maxRequests: SCENARIO_MAX_ATTEMPTS,
 				onBeforeCriticTurn: (criticTurn) => {
 					if (criticTurn === 1) {
 						writeFileSync(
@@ -1370,7 +1542,7 @@ async function main(): Promise<void> {
 				agentDir,
 				extraArgs: ["--no-session", "--followup-framing", "user"],
 				prompt: taskPrompt,
-				timeoutMs: 240_000,
+				timeoutMs: CHILD_PROCESS_TIMEOUT_MS,
 				proxy,
 				sanitize,
 			});
@@ -1484,7 +1656,12 @@ async function main(): Promise<void> {
 				`stderr=${JSON.stringify(run.stderr.trim())}`,
 			);
 
-			const allPassed = !run.timedOut && assertions.every((a) => a.passed);
+			const scenarioOutcome = classifyScenarioOutcome({
+				timedOut: run.timedOut,
+				assertionsPassed: assertions.every((a) => a.passed),
+				budgetOutcome: proxy.budgetOutcome,
+				transportInconclusive: proxy.attemptLog.some((a) => a.status === undefined),
+			});
 			results.push({
 				id: "02-controlled-defect-repair",
 				title:
@@ -1500,11 +1677,14 @@ async function main(): Promise<void> {
 				peakInFlightRequests: peak,
 				...summaryStats,
 				assertions,
-				outcome: allPassed ? "passed" : "failed",
+				outcome: scenarioOutcome,
+				attemptsUsed: proxy.consumedAttempts,
+				retryLog: [...proxy.attemptLog],
+				...(proxy.budgetOutcome !== undefined ? { budgetOutcome: proxy.budgetOutcome } : {}),
 				requests,
 			});
 			console.log(
-				`[live] 02-controlled-defect-repair -> ${allPassed ? "PASSED" : "FAILED"} (${String(requests.length)} requests)`,
+				`[live] 02-controlled-defect-repair -> ${scenarioOutcome.toUpperCase()} (${String(requests.length)} requests, ${String(proxy.consumedAttempts)} upstream attempts)`,
 			);
 		}
 
@@ -1535,7 +1715,7 @@ async function main(): Promise<void> {
 			);
 
 			// Opt-in localization: the defaults are English for both agents.
-			proxy.beginScenario({ maxRequests: 20 });
+			proxy.beginScenario({ maxRequests: SCENARIO_MAX_ATTEMPTS });
 
 			const taskPrompt =
 				"В директории пока есть только check.mjs (файла slug.mjs ещё нет). Нужно реализовать slug.mjs так, чтобы check.mjs проходил, и сопровождать ревью краткими заметками на русском языке.";
@@ -1553,7 +1733,7 @@ async function main(): Promise<void> {
 					"ru",
 				],
 				prompt: taskPrompt,
-				timeoutMs: 240_000,
+				timeoutMs: CHILD_PROCESS_TIMEOUT_MS,
 				proxy,
 				sanitize,
 			});
@@ -1663,7 +1843,12 @@ async function main(): Promise<void> {
 				`stderrLines=${JSON.stringify(run.stderr.trim().split("\n"))}`,
 			);
 
-			const allPassed = !run.timedOut && assertions.every((a) => a.passed);
+			const scenarioOutcome = classifyScenarioOutcome({
+				timedOut: run.timedOut,
+				assertionsPassed: assertions.every((a) => a.passed),
+				budgetOutcome: proxy.budgetOutcome,
+				transportInconclusive: proxy.attemptLog.some((a) => a.status === undefined),
+			});
 			results.push({
 				id: "03-formulate-mixed-lang",
 				title:
@@ -1679,11 +1864,14 @@ async function main(): Promise<void> {
 				peakInFlightRequests: peak,
 				...summaryStats,
 				assertions,
-				outcome: allPassed ? "passed" : "failed",
+				outcome: scenarioOutcome,
+				attemptsUsed: proxy.consumedAttempts,
+				retryLog: [...proxy.attemptLog],
+				...(proxy.budgetOutcome !== undefined ? { budgetOutcome: proxy.budgetOutcome } : {}),
 				requests,
 			});
 			console.log(
-				`[live] 03-formulate-mixed-lang -> ${allPassed ? "PASSED" : "FAILED"} (${String(requests.length)} requests)`,
+				`[live] 03-formulate-mixed-lang -> ${scenarioOutcome.toUpperCase()} (${String(requests.length)} requests, ${String(proxy.consumedAttempts)} upstream attempts)`,
 			);
 		}
 
@@ -1715,7 +1903,7 @@ async function main(): Promise<void> {
 			const midTaskClarification =
 				"Also export multiply(a, b) = a * b from math.mjs and verify it works.";
 
-			proxy.beginScenario({ maxRequests: 24 });
+			proxy.beginScenario({ maxRequests: SCENARIO_MAX_ATTEMPTS });
 			const rpcRun = await runPiRpcMidTaskScenario({
 				piCliJs,
 				extensionPath,
@@ -1724,7 +1912,7 @@ async function main(): Promise<void> {
 				sessionDir,
 				initialPrompt,
 				midTaskClarification,
-				timeoutMs: 240_000,
+				timeoutMs: CHILD_PROCESS_TIMEOUT_MS,
 				proxy,
 				sanitize,
 			});
@@ -1785,8 +1973,12 @@ async function main(): Promise<void> {
 			);
 
 			const summaryStats = summarizeRolesAndTools(requests);
-			const allPassed =
-				!rpcRun.timedOut && rpcRun.finalOutcome === "finished" && assertions.every((a) => a.passed);
+			const scenarioOutcome = classifyScenarioOutcome({
+				timedOut: rpcRun.timedOut || rpcRun.finalOutcome !== "finished",
+				assertionsPassed: assertions.every((a) => a.passed),
+				budgetOutcome: proxy.budgetOutcome,
+				transportInconclusive: proxy.attemptLog.some((a) => a.status === undefined),
+			});
 			results.push({
 				id: "04-mid-task-clarification",
 				title:
@@ -1802,11 +1994,14 @@ async function main(): Promise<void> {
 				peakInFlightRequests: peak,
 				...summaryStats,
 				assertions,
-				outcome: allPassed ? "passed" : "failed",
+				outcome: scenarioOutcome,
+				attemptsUsed: proxy.consumedAttempts,
+				retryLog: [...proxy.attemptLog],
+				...(proxy.budgetOutcome !== undefined ? { budgetOutcome: proxy.budgetOutcome } : {}),
 				requests,
 			});
 			console.log(
-				`[live] 04-mid-task-clarification -> ${allPassed ? "PASSED" : "FAILED"} (${String(requests.length)} requests)`,
+				`[live] 04-mid-task-clarification -> ${scenarioOutcome.toUpperCase()} (${String(requests.length)} requests, ${String(proxy.consumedAttempts)} upstream attempts)`,
 			);
 		}
 
@@ -1828,7 +2023,7 @@ async function main(): Promise<void> {
 			const task2 =
 				"Update counter.mjs so the object returned by createCounter(initial = 0) also has reset() which resets the counter back to initial and returns initial.";
 
-			proxy.beginScenario({ maxRequests: 28 });
+			proxy.beginScenario({ maxRequests: SCENARIO_MAX_ATTEMPTS });
 
 			const run1 = await runPiPrintMode({
 				piCliJs,
@@ -1844,7 +2039,7 @@ async function main(): Promise<void> {
 					"en",
 				],
 				prompt: task1,
-				timeoutMs: 180_000,
+				timeoutMs: CHILD_PROCESS_TIMEOUT_MS,
 				proxy,
 				sanitize,
 			});
@@ -1865,7 +2060,7 @@ async function main(): Promise<void> {
 					"en",
 				],
 				prompt: task2,
-				timeoutMs: 180_000,
+				timeoutMs: CHILD_PROCESS_TIMEOUT_MS,
 				proxy,
 				sanitize,
 			});
@@ -1946,7 +2141,12 @@ async function main(): Promise<void> {
 			);
 
 			const summaryStats = summarizeRolesAndTools(requests);
-			const allPassed = !run1.timedOut && !run2.timedOut && assertions.every((a) => a.passed);
+			const scenarioOutcome = classifyScenarioOutcome({
+				timedOut: run1.timedOut || run2.timedOut,
+				assertionsPassed: assertions.every((a) => a.passed),
+				budgetOutcome: proxy.budgetOutcome,
+				transportInconclusive: proxy.attemptLog.some((a) => a.status === undefined),
+			});
 			results.push({
 				id: "05-persistent-session-reopen",
 				title:
@@ -1962,11 +2162,14 @@ async function main(): Promise<void> {
 				peakInFlightRequests: peak,
 				...summaryStats,
 				assertions,
-				outcome: allPassed ? "passed" : "failed",
+				outcome: scenarioOutcome,
+				attemptsUsed: proxy.consumedAttempts,
+				retryLog: [...proxy.attemptLog],
+				...(proxy.budgetOutcome !== undefined ? { budgetOutcome: proxy.budgetOutcome } : {}),
 				requests,
 			});
 			console.log(
-				`[live] 05-persistent-session-reopen -> ${allPassed ? "PASSED" : "FAILED"} (${String(requests.length)} requests)`,
+				`[live] 05-persistent-session-reopen -> ${scenarioOutcome.toUpperCase()} (${String(requests.length)} requests, ${String(proxy.consumedAttempts)} upstream attempts)`,
 			);
 		}
 
@@ -1997,7 +2200,7 @@ async function main(): Promise<void> {
 			// - Critic Turn 1 sees stepTwo() missing -> submit_followup #1 allowed (iterationCount becomes 1) -> Actor Turn 2 adds stepTwo()
 			// - Critic Turn 2 sees stepThree() missing -> submit_followup #2 hits maxIterations (1) -> loop stops immediately without scheduling Actor Turn 3 or reporting completion!
 			proxy.beginScenario({
-				maxRequests: 24,
+				maxRequests: SCENARIO_MAX_ATTEMPTS,
 				onBeforeCriticTurn: (criticTurn) => {
 					if (criticTurn === 1) {
 						writeFileSync(
@@ -2036,7 +2239,7 @@ async function main(): Promise<void> {
 				agentDir,
 				extraArgs: ["--session-dir", sessionDir, "--max-iterations", "1"],
 				prompt: taskPrompt,
-				timeoutMs: 240_000,
+				timeoutMs: CHILD_PROCESS_TIMEOUT_MS,
 				proxy,
 				sanitize,
 			});
@@ -2091,7 +2294,12 @@ async function main(): Promise<void> {
 				`hasMaxIterationsState=${String(hasMaxIterationsState)}, hasCompletionEntry=${String(hasCompletionEntry)}`,
 			);
 
-			const allPassed = !run.timedOut && assertions.every((a) => a.passed);
+			const scenarioOutcome = classifyScenarioOutcome({
+				timedOut: run.timedOut,
+				assertionsPassed: assertions.every((a) => a.passed),
+				budgetOutcome: proxy.budgetOutcome,
+				transportInconclusive: proxy.attemptLog.some((a) => a.status === undefined),
+			});
 			results.push({
 				id: "06-max-iterations-cap",
 				title:
@@ -2107,11 +2315,14 @@ async function main(): Promise<void> {
 				peakInFlightRequests: peak,
 				...summaryStats,
 				assertions,
-				outcome: allPassed ? "passed" : "failed",
+				outcome: scenarioOutcome,
+				attemptsUsed: proxy.consumedAttempts,
+				retryLog: [...proxy.attemptLog],
+				...(proxy.budgetOutcome !== undefined ? { budgetOutcome: proxy.budgetOutcome } : {}),
 				requests,
 			});
 			console.log(
-				`[live] 06-max-iterations-cap -> ${allPassed ? "PASSED" : "FAILED"} (${String(requests.length)} requests)`,
+				`[live] 06-max-iterations-cap -> ${scenarioOutcome.toUpperCase()} (${String(requests.length)} requests, ${String(proxy.consumedAttempts)} upstream attempts)`,
 			);
 		}
 
@@ -2141,7 +2352,7 @@ async function main(): Promise<void> {
 
 			// Unlock custom suffix option check right before Critic's 1st review turn (Critic has never read check.mjs yet!)
 			proxy.beginScenario({
-				maxRequests: 24,
+				maxRequests: SCENARIO_MAX_ATTEMPTS,
 				onBeforeCriticTurn: (criticTurn) => {
 					if (criticTurn === 1) {
 						writeFileSync(
@@ -2171,7 +2382,7 @@ async function main(): Promise<void> {
 				agentDir,
 				extraArgs: ["--no-session", "--followup-framing", "critique"],
 				prompt: taskPrompt,
-				timeoutMs: 260_000,
+				timeoutMs: CHILD_PROCESS_TIMEOUT_MS,
 				proxy,
 				sanitize,
 			});
@@ -2260,7 +2471,12 @@ async function main(): Promise<void> {
 				`stderr=${JSON.stringify(run.stderr.trim())}`,
 			);
 
-			const allPassed = !run.timedOut && assertions.every((a) => a.passed);
+			const scenarioOutcome = classifyScenarioOutcome({
+				timedOut: run.timedOut,
+				assertionsPassed: assertions.every((a) => a.passed),
+				budgetOutcome: proxy.budgetOutcome,
+				transportInconclusive: proxy.attemptLog.some((a) => a.status === undefined),
+			});
 			results.push({
 				id: "07-critique-framing",
 				title:
@@ -2276,11 +2492,14 @@ async function main(): Promise<void> {
 				peakInFlightRequests: peak,
 				...summaryStats,
 				assertions,
-				outcome: allPassed ? "passed" : "failed",
+				outcome: scenarioOutcome,
+				attemptsUsed: proxy.consumedAttempts,
+				retryLog: [...proxy.attemptLog],
+				...(proxy.budgetOutcome !== undefined ? { budgetOutcome: proxy.budgetOutcome } : {}),
 				requests,
 			});
 			console.log(
-				`[live] 07-critique-framing -> ${allPassed ? "PASSED" : "FAILED"} (${String(requests.length)} requests)`,
+				`[live] 07-critique-framing -> ${scenarioOutcome.toUpperCase()} (${String(requests.length)} requests, ${String(proxy.consumedAttempts)} upstream attempts)`,
 			);
 		}
 	} finally {
@@ -2341,6 +2560,7 @@ async function main(): Promise<void> {
 		`- **Model**: \`${LIVE_MODEL_ID}\` (used for both Actor and Critic)`,
 		`- **Endpoint**: \`${LIVE_CHAT_COMPLETIONS_URL}\``,
 		`- **Global Peak In-Flight Concurrency**: \`${String(mergedMaxInFlight)}\` (configured max = ${String(liveConfig().maxInFlight)})`,
+		`- **Retry policy**: proxy-only, ${String(LIVE_RETRY_LIMITS.maxAttempts)} attempts max for HTTP 429/502/503/504, ${String(Math.round(LIVE_RETRY_LIMITS.baseDelayMs / 1000))}s exponential backoff with jitter capped at ${String(Math.round(LIVE_RETRY_LIMITS.maxDelayMs / 1000))}s, ${String(Math.round(SCENARIO_DEADLINE_MS / 60000))} min scenario budget; pi retries disabled for live runs.`,
 		`- **Total Provider Requests**: \`${String(totalRequests)}\``,
 		"",
 		"| Scenario | Mode | Outcome | Requests | Peak In-Flight | Transitions | Actor Tools | Critic Tools |",
@@ -2355,6 +2575,21 @@ async function main(): Promise<void> {
 	for (const s of mergedScenarios) {
 		mdLines.push(`### \`${s.id}\` — ${s.title}`);
 		mdLines.push(`- **Fixture**: ${s.fixtureDescription}`);
+		if (s.attemptsUsed !== undefined) {
+			mdLines.push(
+				`- **Upstream attempts**: ${String(s.attemptsUsed)}${s.budgetOutcome !== undefined ? ` (budget outcome: \`${s.budgetOutcome}\`)` : ""}`,
+			);
+		}
+		const retried = (s.retryLog ?? []).filter((a) => a.retryDelayMs > 0 || a.status === 429);
+		if (retried.length > 0) {
+			const summaryAttempts = (s.retryLog ?? [])
+				.map(
+					(a) =>
+						`#${String(a.attempt)} status=${a.status === undefined ? "transport-failure" : String(a.status)} wait=${String(Math.round(a.retryDelayMs / 100) / 10)}s`,
+				)
+				.join(", ");
+			mdLines.push(`- **Attempts**: ${summaryAttempts}`);
+		}
 		for (const a of s.assertions) {
 			mdLines.push(`- [${a.passed ? "x" : " "}] \`${a.name}\`: ${a.detail}`);
 		}
@@ -2362,10 +2597,20 @@ async function main(): Promise<void> {
 	}
 	writeFileSync(summaryMdPath, sanitize(mdLines.join("\n")), "utf-8");
 
-	const anyFailed = results.some((r) => r.outcome !== "passed");
+	// Only the scenarios actually executed in this run decide the exit status.
+	// Merging older reports must never turn a partial run into a green one.
+	const anyFailed = results.length === 0 || results.some((r) => r.outcome !== "passed");
 	console.log(
 		`[live] Done. Scenarios: ${String(mergedScenarios.filter((r) => r.outcome === "passed").length)}/${String(mergedScenarios.length)} passed, totalRequests=${String(totalRequests)}, globalPeakInFlight=${String(mergedMaxInFlight)}.`,
 	);
+	const blocked = results.filter((r) => r.outcome === "provider_blocked").length;
+	const inconclusive = results.filter((r) => r.outcome === "inconclusive").length;
+	const failed = results.filter((r) => r.outcome === "failed").length;
+	if (blocked + inconclusive + failed > 0) {
+		console.log(
+			`[live] Non-passing this run: failed=${String(failed)}, provider_blocked=${String(blocked)}, inconclusive=${String(inconclusive)}.`,
+		);
+	}
 	if (anyFailed) {
 		process.exitCode = 1;
 	}
