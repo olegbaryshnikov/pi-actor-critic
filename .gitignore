@@ -6,3 +6,6 @@ dist/
 .env
 .env.*
 !.env.example
+
+# Local live-LLM verification evidence (test/live/verify-openai-compatible.ts)
+.live-verification/

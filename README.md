@@ -57,7 +57,7 @@ Configuration merges in precedence order:
 5. CLI flags
 6. In-session `/actor-critic` command overrides
 
-Example `.pi/actor-critic.json` (mixed-language setup — Actor in English, Critic in Russian):
+Example `.pi/actor-critic.json` (the default setup — English for both agents):
 
 ```json
 {
@@ -66,11 +66,18 @@ Example `.pi/actor-critic.json` (mixed-language setup — Actor in English, Crit
 	"midTaskInputTarget": "critic",
 	"formulateTaskWithCritic": false,
 	"maxIterations": 10,
-	"actorLanguage": "en",
-	"criticLanguage": "ru",
 	"criticModel": "anthropic/claude-sonnet-4-6",
 	"criticThinkingLevel": "medium",
 	"criticTools": ["read", "bash", "grep", "find", "ls"]
+}
+```
+
+Both `actorLanguage` and `criticLanguage` are omitted above: that is the recommended default, giving English plugin-generated text with no redundant language instructions. To opt into another language, set either key explicitly:
+
+```json
+{
+	"actorLanguage": "en",
+	"criticLanguage": "ru"
 }
 ```
 
@@ -116,29 +123,29 @@ Example `.pi/actor-critic.json` + `.pi/prompts/critic-initial.md`:
 ```json
 {
 	"followupFraming": "critique",
-	"actorLanguage": "en",
-	"criticLanguage": "ru",
 	"prompts": {
 		"criticInitialReview": { "file": "./prompts/critic-initial.md" },
-		"criticReview": "{{clarifications}}\n\n## Вывод агента\n{{output}}",
-		"critique": "## замечания ревьюера\n{{followup}}",
-		"clarityInstruction": "Пиши кратко и по существу."
+		"criticReview": "{{clarifications}}\n\n## Agent output\n{{output}}",
+		"critique": "## Reviewer notes\n{{followup}}",
+		"clarityInstruction": "Be concise and concrete."
 	}
 }
 ```
 
 ```markdown
-## Задача
+## Task
 {{task}}
 
 {{clarifications}}
 
-## Вывод агента
+## Agent output
 {{output}}
 
-Проверь код и тесты в рабочей директории и напиши правки либо вызови finish_task. {{clarityInstruction}}
+Inspect the code and tests in the working directory, then either request fixes or call finish_task. {{clarityInstruction}}
 {{languageInstruction}}
 ```
+
+Templates are rendered verbatim, so any language works — the example above is English to match the defaults. Non-English dictionaries (`ru`, `zh-CN`, `es`, …) remain available by setting `actorLanguage` / `criticLanguage`; see the localization section above.
 
 ### CLI Flags
 
@@ -147,8 +154,8 @@ Example `.pi/actor-critic.json` + `.pi/prompts/critic-initial.md`:
 - `--mid-task-target <critic|actor>` — Route mid-task user inputs exclusively to Critic or directly to Actor
 - `--formulate-task` — Have Critic formulate Actor's initial task from the user query
 - `--max-iterations <n>` — Cap Critic follow-up iterations per task (`0` = unlimited)
-- `--actor-language <locale>` — Language preference for Actor and Actor-addressed headings
-- `--critic-language <locale>` — Language preference for Critic and Critic-addressed prompts
+- `--actor-language <locale>` — Language preference for Actor and Actor-addressed headings (default: English, no extra instructions)
+- `--critic-language <locale>` — Language preference for Critic and Critic-addressed prompts (default: English, no extra instructions)
 - `--critic-model <provider/model>` — Override model used by Critic (defaults to Actor's model)
 - `--critic-thinking <level>` — Override thinking level for Critic (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`)
 
@@ -171,6 +178,37 @@ Git hooks (`husky` + `lint-staged`) automatically run Biome formatting/linting a
 
 - **Unit tests (`test/i18n.test.ts`, `test/prompts.test.ts`, `test/config.test.ts`)**: Deterministic verification of locale resolution, 11-locale dictionary completeness, recipient-based localized prompt construction, assistant message squashing across turns and mid-iteration compaction boundaries, first-dialog-only setup, and layered config validation/trust rules.
 - **Mocked-LLM integration & CLI tests (`test/loop.integration.test.ts`)**: Execute against real `@earendil-works/pi-coding-agent` `AgentSession` instances, real built-in workspace tools (`read`, `write`, `ls`, `submit_followup`, `finish_task`) in temporary directories, real `.jsonl` session persistence, mixed-language loops, and the installed `pi` CLI binary (`pi -p -e ...`), using `@earendil-works/pi-ai` `fauxProvider` to script deterministic Actor and Critic model responses. They verify prompt localization and routing mechanics rather than real-model language compliance against external live LLM APIs.
+
+### Live LLM Verification (`npm run test:live`)
+
+`test/live/verify-openai-compatible.ts` is an opt-in, real-model verification suite that runs against **any OpenAI-compatible API**. It is **never** part of `npm test`, and it has no built-in vendor endpoint or model — you supply both.
+
+| Variable | Required | Meaning |
+| --- | --- | --- |
+| `LIVE_API_BASE_URL` | yes | Provider base URL, e.g. `https://host.example/v1`. Pi appends the API path (`/chat/completions`) itself. |
+| `LIVE_API_MODEL` | yes | Model identifier sent to the provider. |
+| `LIVE_API_KEY_FILE` | preferred | Path to a file containing the API key. |
+| `LIVE_API_KEY` | fallback | API key given directly, used when no key file is set. |
+| `LIVE_MAX_IN_FLIGHT` | no | Max concurrent upstream requests (default `1`, must be ≥ 1). |
+| `LIVE_PROVIDER_ID` | no | Local provider id written into the throwaway `models.json` (default `live`). |
+| `LIVE_API` | no | Wire API used by pi (default `openai-completions`). |
+| `LIVE_SCENARIO` | no | Comma-separated scenario id filter (`01`, `03,07`, …). |
+
+The key is read once at startup, immediately removed from `process.env`, and held in memory only for the run; it is never accepted as a CLI argument (so it cannot leak via process listings or shell history) and is never propagated to the spawned `pi` child processes. No key is ever written to disk, logged, or embedded in report output. If no key is supplied, the suite exits without making requests.
+
+The runner starts an in-process loopback proxy in front of the upstream endpoint that (a) enforces the configured concurrency ceiling (one in-flight request by default), (b) records Actor vs. Critic role attribution and tool calls per request, and (c) asserts on the captured wire messages. Each scenario drives the **real installed `pi` CLI** with the extension loaded in either `-p` print mode or `--mode rpc`, inside a throwaway fixture directory, and then independently re-verifies the produced files in a Node subprocess (never trusting the model's own claim of success).
+
+Scenarios cover: basic verified completion under the default English configuration, controlled-defect repair via `submit_followup`, an **explicit localization test** (Actor English / Critic Russian via `--actor-language` / `--critic-language`), mid-task `steer` clarification routed only to the Critic in RPC mode, persistent sessions reopened with `--continue`, the `--max-iterations` cap, and `--followup-framing critique` (`# Agent critique` header delivered while the review note stays out of Actor context).
+
+```bash
+LIVE_API_BASE_URL=https://host.example/v1 LIVE_API_MODEL=some-model \
+  LIVE_API_KEY_FILE=/path/to/key LIVE_SCENARIO=03,07 npm run test:live   # subset
+
+LIVE_API_BASE_URL=https://host.example/v1 LIVE_API_MODEL=some-model \
+  LIVE_API_KEY_FILE=/path/to/key npm run test:live                        # all scenarios
+```
+
+Evidence is written to `.live-verification/report.json` and `.live-verification/SUMMARY.md` (git-ignored). A filtered run merges its results into the existing report instead of overwriting it, so subsets can be re-run incrementally; every artifact is sanitized before it is persisted.
 
 ## Known Limitations
 

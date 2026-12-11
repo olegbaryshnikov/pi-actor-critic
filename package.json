@@ -26,7 +26,8 @@
 		"check:fix": "biome check --write . && npm run typecheck",
 		"typecheck": "tsc --noEmit",
 		"test": "vitest run",
-		"test:watch": "vitest"
+		"test:watch": "vitest",
+		"test:live": "node test/live/verify-openai-compatible.ts"
 	},
 	"lint-staged": {
 		"*.{ts,js,mjs,cjs,json}": ["biome check --write --no-errors-on-unmatched"]

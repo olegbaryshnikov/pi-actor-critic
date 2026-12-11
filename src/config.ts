@@ -426,11 +426,13 @@ export function registerExtensionFlags(pi: ExtensionAPI): void {
 		type: "string",
 	});
 	pi.registerFlag(EXTENSION_FLAGS.actorLanguage, {
-		description: "Language preference for Actor (en, ru, zh-CN, es, pt, fr, de, ja, ko, ar, hi)",
+		description:
+			"Language preference for Actor; defaults to English with no extra instructions (en, ru, zh-CN, es, pt, fr, de, ja, ko, ar, hi)",
 		type: "string",
 	});
 	pi.registerFlag(EXTENSION_FLAGS.criticLanguage, {
-		description: "Language preference for Critic (en, ru, zh-CN, es, pt, fr, de, ja, ko, ar, hi)",
+		description:
+			"Language preference for Critic; defaults to English with no extra instructions (en, ru, zh-CN, es, pt, fr, de, ja, ko, ar, hi)",
 		type: "string",
 	});
 	pi.registerFlag(EXTENSION_FLAGS.criticModel, {

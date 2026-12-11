@@ -10,6 +10,8 @@ import {
 	fauxProvider,
 	fauxText,
 	fauxToolCall,
+	getCurrentSystemPrompt,
+	getCurrentTools,
 } from "@earendil-works/pi-ai";
 import {
 	type AgentSession,
@@ -2432,5 +2434,57 @@ export default function (pi: ExtensionAPI): void {
 		expect(formulateActorFlat).toContain("# Agent critique\\nAdd null guard to parse().");
 		expect(formulateActorFlat).not.toContain("Formulated parser task from query.");
 		expect(formulateActorFlat).not.toContain("Formulation chatter");
+	});
+
+	it("declares unambiguous Critic handoff tool schemas and system-prompt guidelines so verified tasks finish via finish_task instead of extra submit_followup turns", async () => {
+		const harness = await createHarness();
+		let capturedSystemPrompt = "";
+		let capturedTools: ReturnType<typeof getCurrentTools> = [];
+
+		harness.actorFaux.setResponses([fauxAssistantMessage("Implemented clamp.mjs.")]);
+		harness.criticFaux.setResponses([
+			(context) => {
+				capturedSystemPrompt = getCurrentSystemPrompt(context.messages);
+				capturedTools = getCurrentTools(context.messages);
+				return fauxAssistantMessage([
+					fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Verified clamp.mjs." }),
+				]);
+			},
+		]);
+
+		await harness.session.prompt("Create clamp.mjs");
+
+		const submitTool = capturedTools.find((t) => t.name === SUBMIT_FOLLOWUP_TOOL_NAME);
+		const finishTool = capturedTools.find((t) => t.name === FINISH_TASK_TOOL_NAME);
+		expect(submitTool).toBeDefined();
+		expect(finishTool).toBeDefined();
+
+		// 1. Tool descriptions explicitly separate remaining-work handoff (`submit_followup`) from verified completion (`finish_task`)
+		expect(submitTool?.description).toMatch(/work remains|changes/i);
+		expect(submitTool?.description).toContain(FINISH_TASK_TOOL_NAME);
+		expect(finishTool?.description).toMatch(/verified|no further changes/i);
+
+		// 2. `submit_followup.parameters.properties.review.description` must NOT advertise `verification evidence`
+		//    (which caused live models to call submit_followup("No further action needed...") after verification instead of finish_task)
+		const submitProps = (
+			submitTool?.parameters as {
+				properties?: Record<string, { description?: string }>;
+			}
+		).properties;
+		expect(submitProps?.["review"]?.description ?? "").not.toMatch(/verification evidence/i);
+		expect(submitProps?.["prompt"]?.description ?? "").toMatch(/work remains|actionable/i);
+
+		const finishProps = (
+			finishTool?.parameters as {
+				properties?: Record<string, { description?: string }>;
+			}
+		).properties;
+		expect(finishProps?.["summary"]?.description ?? "").toMatch(/verification|completion/i);
+
+		// 3. Critic's built system prompt includes explicit `promptGuidelines` forbidding post-completion `submit_followup`
+		//    and requiring direct workspace verification before `finish_task`
+		expect(capturedSystemPrompt).toMatch(/Never call submit_followup/i);
+		expect(capturedSystemPrompt).toMatch(/call finish_task immediately/i);
+		expect(capturedSystemPrompt).toMatch(/verify target files and checks directly/i);
 	});
 });

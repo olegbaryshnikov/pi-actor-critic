@@ -7,7 +7,7 @@
 	},
 	"files": {
 		"ignoreUnknown": true,
-		"ignore": ["node_modules", "coverage", "dist"]
+		"ignore": ["node_modules", "coverage", "dist", ".live-verification"]
 	},
 	"organizeImports": {
 		"enabled": true

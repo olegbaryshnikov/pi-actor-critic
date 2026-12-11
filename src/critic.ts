@@ -77,11 +77,13 @@ type RecordedHandoff =
 
 const submitFollowupSchema = Type.Object({
 	prompt: Type.String({
-		description: "Exact next instruction or task for the other coding agent",
+		description:
+			"Exact actionable task or required changes for the other coding agent (only when work remains; never use to confirm completion)",
 	}),
 	review: Type.Optional(
 		Type.String({
-			description: "Optional concise review notes, findings, or verification evidence for the user",
+			description:
+				"Optional concise review notes or defect findings for the user explaining what still needs work",
 		}),
 	),
 });
@@ -89,7 +91,8 @@ const submitFollowupSchema = Type.Object({
 const finishTaskSchema = Type.Object({
 	summary: Type.Optional(
 		Type.String({
-			description: "Short completion message summarizing the finished task",
+			description:
+				"Short completion summary (including brief verification confirmation) for the user",
 		}),
 	),
 });
@@ -239,9 +242,13 @@ export class CriticRunner {
 			name: SUBMIT_FOLLOWUP_TOOL_NAME,
 			label: "Submit Follow-Up",
 			description:
-				"Send the next instruction or task to the other coding agent and optionally record concise review notes for the user.",
+				"Send actionable work or required changes to the other coding agent when work remains. Do NOT call this tool when the task is already satisfied — call finish_task instead.",
 			promptSnippet:
-				"Send the next instruction to the other agent via prompt (optional review notes in review)",
+				"Send required work or fixes to the other agent via prompt (only when work remains; optional review notes in review)",
+			promptGuidelines: [
+				"Call submit_followup ONLY when the other coding agent still needs to create, modify, or fix something; every submit_followup call triggers another coding-agent turn.",
+				"Never call submit_followup to confirm that an implementation is correct or that no further action is needed — call finish_task instead.",
+			],
 			parameters: submitFollowupSchema,
 			execute: async (_toolCallId, params, signal) => {
 				if (signal?.aborted === true || this.#abortRequestedInTurn) {
@@ -296,8 +303,13 @@ export class CriticRunner {
 			name: FINISH_TASK_TOOL_NAME,
 			label: "Finish Task",
 			description:
-				"Conclude the Actor-Critic loop when the implementation completely and accurately satisfies the task.",
-			promptSnippet: "Conclude the task when implementation is verified complete",
+				"Conclude the Actor-Critic loop immediately once workspace verification confirms the task is completely satisfied and no further changes are needed.",
+			promptSnippet:
+				"Conclude the task immediately once verified complete (instead of calling submit_followup)",
+			promptGuidelines: [
+				"Once workspace checks confirm the task is satisfied, call finish_task immediately (putting any brief verification summary in summary) instead of calling submit_followup.",
+				"Before calling finish_task, verify target files and checks directly in the workspace rather than assuming they already exist or pass.",
+			],
 			parameters: finishTaskSchema,
 			execute: async (_toolCallId, params, signal) => {
 				if (signal?.aborted === true || this.#abortRequestedInTurn) {
