@@ -2657,4 +2657,201 @@ export default function (pi: ExtensionAPI): void {
 		expect(actorPromptsSeen).toHaveLength(1);
 		expect(getCompletionMessages(harness.session)).toEqual(["Finished after clarification."]);
 	});
+
+	// Per-turn capture: assertions must target the individual NEW user message of
+	// each Critic turn, never the accumulated session history (which legitimately
+	// contains earlier turns' content).
+	function createCriticNewMessageCapture(): {
+		readonly newMessages: string[][];
+		readonly capture: (context: TranscriptContext) => void;
+	} {
+		const newMessages: string[][] = [];
+		let seenUserMessages = 0;
+		return {
+			newMessages,
+			capture: (context: TranscriptContext) => {
+				const all = getUserMessages(context);
+				newMessages.push(all.slice(seenUserMessages));
+				seenUserMessages = all.length;
+			},
+		};
+	}
+
+	it("drains a clarification accepted during Critic initialization before honoring finish_task in the initial formulation path", async () => {
+		const harness = await createHarness({ config: { formulateTaskWithCritic: true } });
+		const gate = createInitGate();
+
+		let actorCalls = 0;
+		harness.actorFaux.setResponses([
+			() => {
+				actorCalls += 1;
+				return fauxAssistantMessage("MUST NOT RUN after premature finish.");
+			},
+		]);
+
+		const criticTurns = createCriticNewMessageCapture();
+		const task = "Create stats.mjs exporting mean(values).";
+		const clarification = "Also export median(values).";
+
+		// Formulation turn answers with finish_task before ever seeing the
+		// clarification; the drain turn must receive it before completion is honored.
+		harness.criticFaux.setResponses([
+			(context) => {
+				criticTurns.capture(context);
+				return fauxAssistantMessage([
+					fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Premature finish." }),
+				]);
+			},
+			(context) => {
+				criticTurns.capture(context);
+				return fauxAssistantMessage([
+					fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Finished after clarification." }),
+				]);
+			},
+		]);
+
+		const pending = harness.session.prompt(task);
+		await gate.waitUntilEntered();
+		await harness.session.prompt(clarification);
+		gate.release();
+		await pending;
+
+		// A second Critic turn must have run — the clarification reaches Critic
+		// before finish_task is honored.
+		expect(criticTurns.newMessages).toHaveLength(2);
+
+		const formulationMessage = criticTurns.newMessages[0]?.join("\n") ?? "";
+		const drainMessage = criticTurns.newMessages[1]?.join("\n") ?? "";
+		// Turn 1 carried the original query (initial formulation).
+		expect(formulationMessage).toContain("mean(values)");
+		// The drain turn delivers ONLY the clarification: no replay of the
+		// original query or the initial formulation setup.
+		expect(drainMessage).toContain("median(values)");
+		expect(drainMessage).not.toContain("mean(values)");
+
+		// Completion reflects the post-clarification decision, not the premature one.
+		expect(getCompletionMessages(harness.session)).toEqual(["Finished after clarification."]);
+		expect(actorCalls).toBe(0);
+	});
+
+	it("delivers pending clarifications to Critic before honoring submit_followup in the initial formulation path", async () => {
+		const harness = await createHarness({ config: { formulateTaskWithCritic: true } });
+		const gate = createInitGate();
+
+		const order: string[] = [];
+		const criticTurns = createCriticNewMessageCapture();
+		const actorNewMessages: string[][] = [];
+		let actorUserMessagesSeen = 0;
+		const task = "Build the parser.";
+		const clarification = "Clarification: reject empty strings.";
+
+		harness.actorFaux.setResponses([
+			(context) => {
+				order.push("actor");
+				const all = getUserMessages(context);
+				actorNewMessages.push(all.slice(actorUserMessagesSeen));
+				actorUserMessagesSeen = all.length;
+				return fauxAssistantMessage("Implemented the revised task.");
+			},
+			() => {
+				order.push("actor");
+				return fauxAssistantMessage("Unexpected second Actor turn.");
+			},
+		]);
+
+		harness.criticFaux.setResponses([
+			(context) => {
+				order.push("critic");
+				criticTurns.capture(context);
+				return fauxAssistantMessage([
+					fauxToolCall(SUBMIT_FOLLOWUP_TOOL_NAME, { prompt: "Draft task from query." }),
+				]);
+			},
+			(context) => {
+				order.push("critic");
+				criticTurns.capture(context);
+				return fauxAssistantMessage([
+					fauxToolCall(SUBMIT_FOLLOWUP_TOOL_NAME, {
+						prompt: "Revised task after clarification.",
+					}),
+				]);
+			},
+			(context) => {
+				order.push("critic");
+				criticTurns.capture(context);
+				return fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Done." })]);
+			},
+		]);
+
+		const pending = harness.session.prompt(task);
+		await gate.waitUntilEntered();
+		await harness.session.prompt(clarification);
+		gate.release();
+		await pending;
+
+		// The Critic saw the clarification (drain turn) BEFORE submit_followup was
+		// honored and the Actor was scheduled.
+		expect(order.slice(0, 2)).toEqual(["critic", "critic"]);
+
+		const drainMessage = criticTurns.newMessages[1]?.join("\n") ?? "";
+		expect(drainMessage).toContain("reject empty strings");
+		// No replay of the original query on the drain turn.
+		expect(drainMessage).not.toContain("Build the parser");
+
+		// Exactly one Actor turn, running the post-clarification follow-up.
+		expect(order.filter((entry) => entry === "actor")).toHaveLength(1);
+		const actorMessage = actorNewMessages[0]?.join("\n") ?? "";
+		expect(actorMessage).toContain("Revised task after clarification.");
+		// Exclusive routing: the clarification text never reaches the Actor.
+		expect(actorMessage).not.toContain("reject empty strings");
+
+		expect(getCompletionMessages(harness.session)).toEqual(["Done."]);
+	});
+
+	it("second deferred Critic pass delivers only the new clarification, never the original task or initial setup", async () => {
+		const harness = await createHarness();
+		const gate = createInitGate();
+
+		const criticTurns = createCriticNewMessageCapture();
+		const task = "Create calc.mjs exporting clamp(value, min, max).";
+		const clarification = "Also reject NaN inputs.";
+
+		harness.actorFaux.setResponses([() => fauxAssistantMessage("Implemented clamp.")]);
+
+		// First Critic pass answers provisionally with finish_task while a
+		// clarification is still queued; the deferred pass must not repeat the
+		// original task/initial setup it already consumed.
+		harness.criticFaux.setResponses([
+			(context) => {
+				criticTurns.capture(context);
+				return fauxAssistantMessage([
+					fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Premature finish." }),
+				]);
+			},
+			(context) => {
+				criticTurns.capture(context);
+				return fauxAssistantMessage([
+					fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Finished with clarification." }),
+				]);
+			},
+		]);
+
+		const pending = harness.session.prompt(task);
+		await gate.waitUntilEntered();
+		await harness.session.prompt(clarification);
+		gate.release();
+		await pending;
+
+		expect(criticTurns.newMessages).toHaveLength(2);
+		const firstMessage = criticTurns.newMessages[0]?.join("\n") ?? "";
+		const secondMessage = criticTurns.newMessages[1]?.join("\n") ?? "";
+
+		// Initial dialog (task + setup) delivered exactly once, on the first pass.
+		expect(firstMessage).toContain("clamp(value, min, max)");
+		// The deferred pass delivers ONLY the new clarification.
+		expect(secondMessage).toContain("Also reject NaN inputs.");
+		expect(secondMessage).not.toContain("clamp(value, min, max)");
+
+		expect(getCompletionMessages(harness.session)).toEqual(["Finished with clarification."]);
+	});
 });

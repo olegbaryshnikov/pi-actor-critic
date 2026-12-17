@@ -790,6 +790,64 @@ export function createActorCriticExtension(
 					return { action: "handled" };
 				}
 
+				// Clarifications accepted while the formulation turn was in flight were
+				// not part of the prompt it answered. Drain them into additional Critic
+				// turns BEFORE honoring finish_task/submit_followup, so accepted input
+				// is never dropped behind a completion message or handed to the Actor
+				// unseen. The initial query/setup was delivered by the formulation
+				// prompt itself and is never replayed on these drain turns.
+				for (
+					let pass = 0;
+					pass <= MAX_DEFERRED_REVIEW_PASSES &&
+					pendingClarifications.length > 0 &&
+					decision.kind !== "aborted_or_error" &&
+					decision.kind !== "inconclusive";
+					pass += 1
+				) {
+					const drainClarifications = pendingClarifications;
+					pendingClarifications = [];
+					const drainPayload = buildCriticReviewPrompt({
+						prompts: config.prompts,
+						squashedOutput: "",
+						initialTask: undefined,
+						initialImages: undefined,
+						includeCriticTask: false,
+						clarifications: drainClarifications,
+						criticLanguage: config.criticLanguage,
+						actorLanguage: config.actorLanguage,
+					});
+
+					updateStatusUi(ctx, "Critic reviewing");
+					if (ctx.hasUI) {
+						ctx.ui.setWorkingMessage("Critic reviewing...");
+					}
+					try {
+						decision = await critic.runTurn(
+							ctx,
+							config,
+							drainPayload.text,
+							drainPayload.images,
+							(usage) => pi.appendUsage(usage),
+						);
+					} catch (error) {
+						decision = {
+							kind: "aborted_or_error",
+							reason: error instanceof Error ? error.message : String(error),
+						};
+					} finally {
+						if (ctx.hasUI) {
+							ctx.ui.setWorkingMessage();
+						}
+					}
+
+					// Stale result (disabled or reset while the Critic ran): drop silently.
+					if (!isOperationCurrent(operationGenerationAtStart)) {
+						resetLoopTransientState();
+						updateStatusUi(ctx);
+						return { action: "handled" };
+					}
+				}
+
 				if (decision.kind === "aborted_or_error" || decision.kind === "inconclusive") {
 					recordOutcome(
 						decision.kind === "inconclusive" ? "inconclusive" : "error",
@@ -798,6 +856,18 @@ export function createActorCriticExtension(
 					resetLoopTransientState();
 					updateStatusUi(ctx);
 					reportDiagnostic(ctx, decision.reason, "error");
+					return { action: "handled" };
+				}
+
+				// The deferred-pass bound was reached with input still undelivered:
+				// stop explicitly as inconclusive — never claim completion, never
+				// silently drop the accepted clarification.
+				if (pendingClarifications.length > 0) {
+					const reason = `Clarifications remain undelivered after ${String(MAX_DEFERRED_REVIEW_PASSES)} deferred Critic passes.`;
+					recordOutcome("inconclusive", reason);
+					resetLoopTransientState();
+					updateStatusUi(ctx);
+					reportDiagnostic(ctx, reason, "error");
 					return { action: "handled" };
 				}
 
@@ -895,7 +965,6 @@ export function createActorCriticExtension(
 			const consumedClarifications = pendingClarifications;
 			pendingClarifications = [];
 
-			const isCriticFirstDialog = !critic.hasStartedDialog;
 			const reviewOperationGeneration = operationGeneration;
 
 			// Clarifications accepted while a Critic turn is in flight were not part
@@ -903,27 +972,35 @@ export function createActorCriticExtension(
 			// deferral set, so every accepted clarification reaches the Critic before
 			// its decision is treated as final. The bound only guards against a
 			// pathological input flood; it is not a normal code path.
-			let deferredFromInFlight: CriticClarification[] = [];
+			//
+			// Initial task/setup is consumed exactly once — by the first actual
+			// Critic turn of this settle — and every later pass receives only input
+			// that has not been delivered yet: never the original query/setup
+			// again, and never a clarification an earlier pass already carried.
+			let undeliveredTask = consumedTask;
+			let undeliveredClarifications: CriticClarification[] = [...consumedClarifications];
 			let decision: Awaited<ReturnType<CriticRunner["runTurn"]>> | undefined;
 			for (let attempt = 0; attempt <= MAX_DEFERRED_REVIEW_PASSES; attempt += 1) {
-				const mergedClarifications: CriticClarification[] =
-					!isCriticFirstDialog && consumedTask !== undefined
-						? [
-								{
-									text: consumedTask.text,
-									images: consumedTask.images,
-								},
-								...consumedClarifications,
-								...deferredFromInFlight,
-							]
-						: [...consumedClarifications, ...deferredFromInFlight];
+				// Recomputed per actual turn: only while the Critic dialog has not
+				// started may this turn carry the initial task and setup.
+				const includeInitialTask = !critic.hasStartedDialog;
+				const initialTask = includeInitialTask ? undeliveredTask : undefined;
+				const mergedClarifications: CriticClarification[] = [];
+				if (undeliveredTask !== undefined && !includeInitialTask) {
+					mergedClarifications.push({
+						text: undeliveredTask.text,
+						images: undeliveredTask.images,
+					});
+				}
+				undeliveredTask = undefined;
+				mergedClarifications.push(...undeliveredClarifications);
 
 				const reviewPayload = buildCriticReviewPrompt({
 					prompts: config.prompts,
 					squashedOutput,
-					initialTask: isCriticFirstDialog ? consumedTask?.text : undefined,
-					initialImages: isCriticFirstDialog ? consumedTask?.images : undefined,
-					includeCriticTask: isCriticFirstDialog,
+					initialTask: initialTask?.text,
+					initialImages: initialTask?.images,
+					includeCriticTask: includeInitialTask,
 					clarifications: mergedClarifications,
 					criticLanguage: config.criticLanguage,
 					actorLanguage: config.actorLanguage,
@@ -960,12 +1037,12 @@ export function createActorCriticExtension(
 					return undefined;
 				}
 
-				deferredFromInFlight = pendingClarifications;
+				undeliveredClarifications = pendingClarifications;
 				pendingClarifications = [];
 				const canContinue =
 					decision.kind === "finished" ||
-					(decision.kind === "followup" && deferredFromInFlight.length > 0);
-				if (deferredFromInFlight.length === 0 || !canContinue) {
+					(decision.kind === "followup" && undeliveredClarifications.length > 0);
+				if (undeliveredClarifications.length === 0 || !canContinue) {
 					break;
 				}
 			}
@@ -981,6 +1058,18 @@ export function createActorCriticExtension(
 				resetLoopTransientState();
 				updateStatusUi(ctx);
 				reportDiagnostic(ctx, decision.reason, "error");
+				return undefined;
+			}
+
+			// The deferred-pass bound was reached with input still undelivered:
+			// stop explicitly as inconclusive — never claim completion, never
+			// silently drop the accepted input.
+			if (undeliveredClarifications.length > 0 || undeliveredTask !== undefined) {
+				const reason = `Clarifications remain undelivered after ${String(MAX_DEFERRED_REVIEW_PASSES)} deferred Critic passes.`;
+				recordOutcome("inconclusive", reason);
+				resetLoopTransientState();
+				updateStatusUi(ctx);
+				reportDiagnostic(ctx, reason, "error");
 				return undefined;
 			}
 
