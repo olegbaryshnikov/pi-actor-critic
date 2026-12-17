@@ -5,6 +5,39 @@ An Actor–Critic extension for [`pi`](https://pi.dev): your coding agent (the
 iteration against the task, and they go back and forth until the Critic
 verifies the work is done.
 
+## See it in action
+
+**One agent builds. Another checks. You stay in control.**
+Separate persistent sessions, shared project files, and tool-based reviews —
+without leaving pi.
+
+### Live demo · three Actor iterations
+
+![Live Actor–Critic demo: a Russian-speaking Critic guides an English-speaking Actor through a duration parser, CLI, and documentation](docs/demos/actor-critic-live.gif)
+
+A real `glm-4.5-flash` session: the Critic formulates the first task, then
+checks a duration parser, CLI, and README across three planned Actor iterations.
+The Critic reads the files and runs the tests before finishing; all eight tests
+pass. This demo uses Russian Critic reviews and English Actor responses to show
+independent language settings. Waiting time is shortened; captions and turn
+indicators are presentation overlays, not extension UI.
+
+<details>
+<summary><strong>Quick walkthrough · catch an edge case, repair, verify (15 seconds)</strong></summary>
+
+![Scripted Actor–Critic walkthrough: the Critic catches an empty-array edge case and verifies the Actor's repair](docs/demos/actor-critic-scripted.gif)
+
+Scripted model responses, real pi CLI and tool execution. The Critic catches
+an empty-array edge case, sends an actionable follow-up, and verifies the fix.
+Captions and turn indicators are presentation overlays.
+
+</details>
+
+[Install](#installation) · [Quick start](#quick-start) ·
+[Configuration](#configuration) · [How it works](#how-it-works)
+
+## How it works
+
 ![pi-actor-critic pipeline](docs/diagrams/actor-critic-pipeline.svg)
 
 > Each side keeps its own persistent session; both run in your project's
@@ -15,8 +48,6 @@ verifies the work is done.
 > answer or dismissed dialog continues the review, and `/actor-critic off`
 > releases a pending checkpoint and stops progression. `midTaskInputTarget:
 > "actor"` routes mid-task clarifications to the Actor instead.
-
-## How it works
 
 - The Actor's output for each iteration is squashed verbatim and handed to the
   Critic, which inspects the repository with its own tools.
