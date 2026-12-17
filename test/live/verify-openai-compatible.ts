@@ -78,7 +78,6 @@ let LIVE_CONFIG: LiveConfig | undefined;
 let LIVE_MODEL_ID = "";
 let LIVE_MODEL_REF = "";
 let LIVE_CHAT_COMPLETIONS_URL = "";
-let LIVE_PROVIDER_ID = DEFAULT_PROVIDER_ID;
 
 function requireEnv(name: string): string {
 	const raw = process.env[name];
@@ -129,7 +128,6 @@ function loadLiveConfig(): LiveConfig {
 	LIVE_MODEL_ID = config.modelId;
 	LIVE_MODEL_REF = config.modelRef;
 	LIVE_CHAT_COMPLETIONS_URL = config.chatCompletionsUrl;
-	LIVE_PROVIDER_ID = config.providerId;
 	return config;
 }
 
@@ -167,7 +165,7 @@ interface AssertionRecord {
 	readonly detail: string;
 }
 
-interface ScenarioEvidence {
+export interface ScenarioEvidence {
 	readonly id: string;
 	readonly title: string;
 	readonly model: string;
@@ -1297,6 +1295,97 @@ function verifyModuleInSubprocess(
 			detail: sanitize(err instanceof Error ? err.message : String(err)),
 		};
 	}
+}
+
+export interface RunReportInput {
+	readonly reportDir: string;
+	/** Scenarios executed in THIS invocation only — never merged with older reports. */
+	readonly results: readonly ScenarioEvidence[];
+	readonly provider: string;
+	readonly api: string;
+	readonly model: string;
+	readonly endpoint: string;
+	readonly maxInFlight: number;
+	/** Global peak in-flight concurrency observed during this run. */
+	readonly globalMaxInFlight: number;
+	readonly sanitize: (input: string) => string;
+}
+
+/**
+ * Write report.json and SUMMARY.md for one invocation's results and return the
+ * console headline. Existing reports are deliberately never read or merged:
+ * aggregates (request counts, concurrency) and outcomes must describe only the
+ * scenarios executed in the current run, so a blocked rerun can never inherit
+ * an earlier run's pass and a filtered run reports exactly what it ran.
+ */
+export function writeRunReport(input: RunReportInput): string {
+	const { reportDir, results, sanitize } = input;
+	const reportJsonPath = join(reportDir, "report.json");
+	const summaryMdPath = join(reportDir, "SUMMARY.md");
+
+	const runMaxInFlight = results.reduce(
+		(acc, r) => Math.max(acc, r.peakInFlightRequests),
+		input.globalMaxInFlight,
+	);
+	const totalRequests = results.reduce((acc, r) => acc + r.requestCount, 0);
+	const reportPayload = {
+		generatedAt: new Date().toISOString(),
+		provider: input.provider,
+		api: input.api,
+		model: input.model,
+		endpoint: input.endpoint,
+		maxInFlight: input.maxInFlight,
+		globalPeakInFlightRequests: runMaxInFlight,
+		totalRequests,
+		scenarios: [...results],
+	};
+
+	writeFileSync(reportJsonPath, sanitize(JSON.stringify(reportPayload, null, 2)), "utf-8");
+
+	const mdLines: string[] = [
+		"# Live LLM Verification Report (OpenAI-compatible API)",
+		"",
+		`- **Model**: \`${input.model}\` (used for both Actor and Critic)`,
+		`- **Endpoint**: \`${input.endpoint}\``,
+		`- **Global Peak In-Flight Concurrency**: \`${String(runMaxInFlight)}\` (configured max = ${String(input.maxInFlight)})`,
+		`- **Retry policy**: proxy-only, ${String(LIVE_RETRY_LIMITS.maxAttempts)} attempts max for HTTP 429/502/503/504, ${String(Math.round(LIVE_RETRY_LIMITS.baseDelayMs / 1000))}s exponential backoff with jitter capped at ${String(Math.round(LIVE_RETRY_LIMITS.maxDelayMs / 1000))}s, ${String(Math.round(SCENARIO_DEADLINE_MS / 60000))} min scenario budget; pi retries disabled for live runs.`,
+		`- **Total Provider Requests**: \`${String(totalRequests)}\``,
+		"",
+		"| Scenario | Mode | Outcome | Requests | Peak In-Flight | Transitions | Actor Tools | Critic Tools |",
+		"| --- | --- | --- | --- | --- | --- | --- | --- |",
+	];
+	for (const s of results) {
+		mdLines.push(
+			`| \`${s.id}\` | \`${s.mode}\` | **${s.outcome}** | ${String(s.requestCount)} | ${String(s.peakInFlightRequests)} | \`${s.transitions.join(" -> ")}\` | \`${s.actorToolsUsed.join(", ") || "-"}\` | \`${s.criticToolsUsed.join(", ") || "-"}\` |`,
+		);
+	}
+	mdLines.push("", "## Assertions per Scenario", "");
+	for (const s of results) {
+		mdLines.push(`### \`${s.id}\` — ${s.title}`);
+		mdLines.push(`- **Fixture**: ${s.fixtureDescription}`);
+		if (s.attemptsUsed !== undefined) {
+			mdLines.push(
+				`- **Upstream attempts**: ${String(s.attemptsUsed)}${s.budgetOutcome !== undefined ? ` (budget outcome: \`${s.budgetOutcome}\`)` : ""}`,
+			);
+		}
+		const retried = (s.retryLog ?? []).filter((a) => a.retryDelayMs > 0 || a.status === 429);
+		if (retried.length > 0) {
+			const summaryAttempts = (s.retryLog ?? [])
+				.map(
+					(a) =>
+						`#${String(a.attempt)} status=${a.status === undefined ? "transport-failure" : String(a.status)} wait=${String(Math.round(a.retryDelayMs / 100) / 10)}s`,
+				)
+				.join(", ");
+			mdLines.push(`- **Attempts**: ${summaryAttempts}`);
+		}
+		for (const a of s.assertions) {
+			mdLines.push(`- [${a.passed ? "x" : " "}] \`${a.name}\`: ${a.detail}`);
+		}
+		mdLines.push("");
+	}
+	writeFileSync(summaryMdPath, sanitize(mdLines.join("\n")), "utf-8");
+
+	return `[live] Done. Scenarios: ${String(results.filter((r) => r.outcome === "passed").length)}/${String(results.length)} passed, totalRequests=${String(totalRequests)}, globalPeakInFlight=${String(runMaxInFlight)}.`;
 }
 
 async function main(): Promise<void> {
@@ -2509,100 +2598,22 @@ async function main(): Promise<void> {
 		}
 	}
 
-	const reportJsonPath = join(reportDir, "report.json");
-	const summaryMdPath = join(reportDir, "SUMMARY.md");
-
-	let mergedScenarios: ScenarioEvidence[] = results;
-	if (filterTokens.length > 0 && existsSync(reportJsonPath)) {
-		try {
-			const existing = JSON.parse(readFileSync(reportJsonPath, "utf-8")) as {
-				scenarios?: ScenarioEvidence[];
-			};
-			if (Array.isArray(existing.scenarios)) {
-				const byId = new Map<string, ScenarioEvidence>();
-				for (const s of existing.scenarios) {
-					if ((SCENARIO_IDS as readonly string[]).includes(s.id)) {
-						byId.set(s.id, s);
-					}
-				}
-				for (const s of results) {
-					byId.set(s.id, s);
-				}
-				mergedScenarios = [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
-			}
-		} catch {
-			mergedScenarios = results;
-		}
-	}
-
-	const mergedMaxInFlight = mergedScenarios.reduce(
-		(acc, r) => Math.max(acc, r.peakInFlightRequests),
+	const headline = writeRunReport({
+		reportDir,
+		results,
+		provider: config.providerId,
+		api: config.api,
+		model: config.modelId,
+		endpoint: config.chatCompletionsUrl,
+		maxInFlight: config.maxInFlight,
 		globalMaxInFlight,
-	);
-	const totalRequests = mergedScenarios.reduce((acc, r) => acc + r.requestCount, 0);
-	const reportPayload = {
-		generatedAt: new Date().toISOString(),
-		provider: LIVE_PROVIDER_ID,
-		api: liveConfig().api,
-		model: LIVE_MODEL_ID,
-		endpoint: LIVE_CHAT_COMPLETIONS_URL,
-		maxInFlight: liveConfig().maxInFlight,
-		globalPeakInFlightRequests: mergedMaxInFlight,
-		totalRequests,
-		scenarios: mergedScenarios,
-	};
-
-	writeFileSync(reportJsonPath, sanitize(JSON.stringify(reportPayload, null, 2)), "utf-8");
-
-	const mdLines: string[] = [
-		"# Live LLM Verification Report (OpenAI-compatible API)",
-		"",
-		`- **Model**: \`${LIVE_MODEL_ID}\` (used for both Actor and Critic)`,
-		`- **Endpoint**: \`${LIVE_CHAT_COMPLETIONS_URL}\``,
-		`- **Global Peak In-Flight Concurrency**: \`${String(mergedMaxInFlight)}\` (configured max = ${String(liveConfig().maxInFlight)})`,
-		`- **Retry policy**: proxy-only, ${String(LIVE_RETRY_LIMITS.maxAttempts)} attempts max for HTTP 429/502/503/504, ${String(Math.round(LIVE_RETRY_LIMITS.baseDelayMs / 1000))}s exponential backoff with jitter capped at ${String(Math.round(LIVE_RETRY_LIMITS.maxDelayMs / 1000))}s, ${String(Math.round(SCENARIO_DEADLINE_MS / 60000))} min scenario budget; pi retries disabled for live runs.`,
-		`- **Total Provider Requests**: \`${String(totalRequests)}\``,
-		"",
-		"| Scenario | Mode | Outcome | Requests | Peak In-Flight | Transitions | Actor Tools | Critic Tools |",
-		"| --- | --- | --- | --- | --- | --- | --- | --- |",
-	];
-	for (const s of mergedScenarios) {
-		mdLines.push(
-			`| \`${s.id}\` | \`${s.mode}\` | **${s.outcome}** | ${String(s.requestCount)} | ${String(s.peakInFlightRequests)} | \`${s.transitions.join(" -> ")}\` | \`${s.actorToolsUsed.join(", ") || "-"}\` | \`${s.criticToolsUsed.join(", ") || "-"}\` |`,
-		);
-	}
-	mdLines.push("", "## Assertions per Scenario", "");
-	for (const s of mergedScenarios) {
-		mdLines.push(`### \`${s.id}\` — ${s.title}`);
-		mdLines.push(`- **Fixture**: ${s.fixtureDescription}`);
-		if (s.attemptsUsed !== undefined) {
-			mdLines.push(
-				`- **Upstream attempts**: ${String(s.attemptsUsed)}${s.budgetOutcome !== undefined ? ` (budget outcome: \`${s.budgetOutcome}\`)` : ""}`,
-			);
-		}
-		const retried = (s.retryLog ?? []).filter((a) => a.retryDelayMs > 0 || a.status === 429);
-		if (retried.length > 0) {
-			const summaryAttempts = (s.retryLog ?? [])
-				.map(
-					(a) =>
-						`#${String(a.attempt)} status=${a.status === undefined ? "transport-failure" : String(a.status)} wait=${String(Math.round(a.retryDelayMs / 100) / 10)}s`,
-				)
-				.join(", ");
-			mdLines.push(`- **Attempts**: ${summaryAttempts}`);
-		}
-		for (const a of s.assertions) {
-			mdLines.push(`- [${a.passed ? "x" : " "}] \`${a.name}\`: ${a.detail}`);
-		}
-		mdLines.push("");
-	}
-	writeFileSync(summaryMdPath, sanitize(mdLines.join("\n")), "utf-8");
+		sanitize,
+	});
+	console.log(headline);
 
 	// Only the scenarios actually executed in this run decide the exit status.
-	// Merging older reports must never turn a partial run into a green one.
+	// Older reports are never merged in, so a partial run can never go green.
 	const anyFailed = results.length === 0 || results.some((r) => r.outcome !== "passed");
-	console.log(
-		`[live] Done. Scenarios: ${String(mergedScenarios.filter((r) => r.outcome === "passed").length)}/${String(mergedScenarios.length)} passed, totalRequests=${String(totalRequests)}, globalPeakInFlight=${String(mergedMaxInFlight)}.`,
-	);
 	const blocked = results.filter((r) => r.outcome === "provider_blocked").length;
 	const inconclusive = results.filter((r) => r.outcome === "inconclusive").length;
 	const failed = results.filter((r) => r.outcome === "failed").length;
