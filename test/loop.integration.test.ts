@@ -98,23 +98,31 @@ function createInitGate(): InitGate {
 // Interactive pre-review checkpoint: a fake TUI text-input layered over the
 // harness's default print-mode UI. Partial `as never` matches the established
 // uiContext pattern used elsewhere in this file; only `input` behaves, the
-// rest are no-ops the plugin may call when hasUI is true.
+// rest are no-ops the plugin may call when hasUI is true. `input` forwards
+// the dialog options so tests can assert the operation-scoped AbortSignal.
 function createCheckpointUi(): {
 	readonly ui: never;
 	readonly inputTitles: string[];
-	answerWith(handler: (title: string) => Promise<string | undefined>): void;
+	readonly inputSignals: (AbortSignal | undefined)[];
+	answerWith(
+		handler: (title: string, opts?: { signal?: AbortSignal }) => Promise<string | undefined>,
+	): void;
 } {
 	const inputTitles: string[] = [];
-	let handler: (title: string) => Promise<string | undefined> = async () => undefined;
+	const inputSignals: (AbortSignal | undefined)[] = [];
+	let handler: (title: string, opts?: { signal?: AbortSignal }) => Promise<string | undefined> =
+		async () => undefined;
 	return {
 		inputTitles,
+		inputSignals,
 		answerWith: (next) => {
 			handler = next;
 		},
 		ui: {
-			input: (title: string) => {
+			input: (title: string, _placeholder?: string, opts?: { signal?: AbortSignal }) => {
 				inputTitles.push(title);
-				return handler(title);
+				inputSignals.push(opts?.signal);
+				return handler(title, opts);
 			},
 			notify: () => {},
 			setStatus: () => {},
@@ -3176,6 +3184,67 @@ export default function (pi: ExtensionAPI): void {
 		expect(criticCalls).toBe(0);
 		expect(actorCalls).toBe(1);
 		expect(checkpoint.inputTitles).toHaveLength(1);
+		expect(getCompletionMessages(harness.session)).toEqual([]);
+		expect(getReviewEntries(harness.session)).toEqual([]);
+	});
+
+	it("releases the pending checkpoint dialog on task disable without any submitted answer", async () => {
+		const harness = await createHarness({ config: { criticReviewCheckpoint: true } });
+		const checkpoint = createCheckpointUi();
+		await harness.session.bindExtensions({ mode: "tui", uiContext: checkpoint.ui });
+
+		let dialogOpened: (() => void) | undefined;
+		const opened = new Promise<void>((resolve) => {
+			dialogOpened = resolve;
+		});
+		// Signal-aware stub: mirrors the native dialog, which removes itself
+		// when the dialog's AbortSignal fires. The test never submits an
+		// answer — only the signal can release this promise.
+		checkpoint.answerWith(
+			(_title, opts) =>
+				new Promise<string | undefined>((resolve, reject) => {
+					const signal = opts?.signal;
+					if (signal === undefined) {
+						reject(new Error("checkpoint dialog opened without an AbortSignal"));
+						return;
+					}
+					dialogOpened?.();
+					if (signal.aborted) {
+						resolve(undefined);
+						return;
+					}
+					signal.addEventListener("abort", () => resolve(undefined), { once: true });
+				}),
+		);
+
+		let actorCalls = 0;
+		let criticCalls = 0;
+		harness.actorFaux.setResponses([
+			() => {
+				actorCalls += 1;
+				return fauxAssistantMessage("Implemented feature.");
+			},
+		]);
+		harness.criticFaux.setResponses([
+			() => {
+				criticCalls += 1;
+				return fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Done." })]);
+			},
+		]);
+
+		const pending = harness.session.prompt("Create feature.");
+		await opened;
+
+		// Disable the whole task while the dialog is open. No answer is ever
+		// submitted: the operation-scoped signal must release the dialog and
+		// let the original operation settle.
+		await harness.session.prompt("/actor-critic off");
+		await pending;
+
+		expect(criticCalls).toBe(0);
+		expect(actorCalls).toBe(1);
+		expect(checkpoint.inputTitles).toHaveLength(1);
+		expect(checkpoint.inputSignals[0]).toBeInstanceOf(AbortSignal);
 		expect(getCompletionMessages(harness.session)).toEqual([]);
 		expect(getReviewEntries(harness.session)).toEqual([]);
 	});

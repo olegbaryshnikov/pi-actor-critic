@@ -250,18 +250,20 @@ function reportDiagnostic(
  *   stdin is never touched, so those modes cannot hang;
  * - the answer is blank (trimming detects emptiness only);
  * - the dialog was cancelled; or
- * - the UI failed to open the dialog.
+ * - `signal` aborted (disable/reset/shutdown released the dialog) or the
+ *   UI failed to open it.
  */
 async function promptReviewCheckpoint(
 	ctx: ExtensionContext,
 	question: string,
+	signal: AbortSignal,
 ): Promise<string | undefined> {
 	if (ctx.mode !== "tui") {
 		return undefined;
 	}
 	try {
-		const answer = await ctx.ui.input(question);
-		if (answer === undefined) {
+		const answer = await ctx.ui.input(question, undefined, { signal });
+		if (signal.aborted || answer === undefined) {
 			return undefined;
 		}
 		return answer.trim().length > 0 ? answer : undefined;
@@ -320,11 +322,18 @@ export function createActorCriticExtension(
 		// session reset, shutdown). A Critic turn compares the value it captured
 		// on entry so a stale result can never schedule Actor or emit messages.
 		let operationGeneration = 0;
+		// The pre-review checkpoint dialog currently awaiting an answer, if any.
+		// The same disable/reset/shutdown paths that bump `operationGeneration`
+		// abort this controller, so a cancelled task releases the pending wait
+		// (and dismisses the native dialog) instead of leaving it open.
+		let pendingCheckpointDialog: AbortController | undefined;
 		let pendingFollowUpToActor: PendingActorFollowUp | undefined;
 		let expectingExtensionFollowUpCount = 0;
 
 		function resetLoopTransientState(): void {
 			operationGeneration += 1;
+			pendingCheckpointDialog?.abort();
+			pendingCheckpointDialog = undefined;
 			loopActive = false;
 			iterationCount = 0;
 			iterationStartLeafId = null;
@@ -983,16 +992,24 @@ export function createActorCriticExtension(
 			// Critic reviews this Actor iteration and let the user add one
 			// clarification. The question and the answer never reach the
 			// Actor; a non-blank answer is routed exclusively to the Critic
-			// with the queued clarifications consumed below. The operation
-			// generation is captured around the dialog so a disable/reset/
-			// shutdown while it is open still cancels the review.
+			// with the queued clarifications consumed below. The dialog gets
+			// an operation-scoped AbortSignal: a disable/reset/shutdown while
+			// it is open releases the dialog and the captured generation then
+			// cancels the review, while merely dismissing the dialog leaves
+			// the generation current and the review continues.
 			let checkpointAnswer: string | undefined;
 			if (config.criticReviewCheckpoint) {
 				const checkpointGeneration = operationGeneration;
+				const dialog = new AbortController();
+				pendingCheckpointDialog = dialog;
 				checkpointAnswer = await promptReviewCheckpoint(
 					ctx,
 					config.prompts.reviewCheckpointQuestion,
+					dialog.signal,
 				);
+				if (pendingCheckpointDialog === dialog) {
+					pendingCheckpointDialog = undefined;
+				}
 				if (!isOperationCurrent(checkpointGeneration)) {
 					resetLoopTransientState();
 					updateStatusUi(ctx);
