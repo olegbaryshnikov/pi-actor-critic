@@ -7,10 +7,14 @@ verifies the work is done.
 
 ![pi-actor-critic pipeline](docs/diagrams/actor-critic-pipeline.svg)
 
-> Both sessions run in your project's working directory with separate
-> conversation histories. The checkpoint is opt-in and TUI-only: a non-blank
-> answer reaches only the Critic, a blank answer or dismissed dialog continues
-> the review, while `/actor-critic off` or a task cancellation stops the loop.
+> Each side keeps its own persistent session; both run in your project's
+> working directory. Dashed lines are optional or user-input paths.
+> `formulateTaskWithCritic` adds the optional initial route through the Critic.
+> `criticReviewCheckpoint` (off by default, skipped outside TUI) gates each
+> review on your input: a non-blank answer goes only to the Critic, a blank
+> answer or dismissed dialog continues the review, and `/actor-critic off`
+> releases a pending checkpoint and stops progression. `midTaskInputTarget:
+> "actor"` routes mid-task clarifications to the Actor instead.
 
 ## How it works
 
@@ -109,5 +113,5 @@ The diagram above is plain-text [D2](https://d2lang.com) rendered with TALA
 (D2's built-in layout engine, d2 ≥ 0.11):
 
 ```bash
-d2 --layout=tala docs/diagrams/actor-critic-pipeline.d2 docs/diagrams/actor-critic-pipeline.svg
+d2 --layout=tala --pad 40 docs/diagrams/actor-critic-pipeline.d2 docs/diagrams/actor-critic-pipeline.svg
 ```
