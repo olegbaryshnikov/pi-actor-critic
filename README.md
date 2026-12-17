@@ -1,9 +1,38 @@
 # pi-actor-critic
 
-An Actor–Critic extension for [`pi`](https://pi.dev): your coding agent (the
-**Actor**) performs the task, a second agent (the **Critic**) reviews every
-iteration against the task, and they go back and forth until the Critic
-verifies the work is done.
+**Stop copy-pasting review feedback. Give your coding agent a Critic.**
+
+An extension for [`pi`](https://pi.dev) that automates the **build → review → fix**
+loop: the Actor writes code; the Critic inspects files, runs checks, and requests
+fixes until it verifies the task is done. **Less babysitting. Tool-based review.**
+
+Separate agent histories. Shared project files. You stay in control.
+
+## See it in action
+
+### Live demo · three iterations, eight passing tests
+
+![Live Actor–Critic demo: a Russian-speaking Critic guides an English-speaking Actor through a duration parser, CLI, and documentation](docs/demos/actor-critic-live.gif)
+
+Real `glm-4.5-flash` calls: **parser → CLI → docs**, with Critic checks at each
+stage. Russian Critic, English Actor — independent language settings in action.
+
+<details>
+<summary><strong>15-second walkthrough · spot the bug, fix it, verify</strong></summary>
+
+![Scripted Actor–Critic walkthrough: the Critic catches an empty-array edge case and verifies the Actor's repair](docs/demos/actor-critic-scripted.gif)
+
+The Critic catches an empty-array bug and verifies the repair.
+Scripted model responses; real pi CLI and tools.
+
+</details>
+
+*Demos use shortened waits and editorial captions/turn badges, not extension UI.*
+
+[Install](#installation) · [Quick start](#quick-start) ·
+[Configuration](#configuration) · [How it works](#how-it-works)
+
+## How it works
 
 ![pi-actor-critic pipeline](docs/diagrams/actor-critic-pipeline.svg)
 
@@ -15,8 +44,6 @@ verifies the work is done.
 > answer or dismissed dialog continues the review, and `/actor-critic off`
 > releases a pending checkpoint and stops progression. `midTaskInputTarget:
 > "actor"` routes mid-task clarifications to the Actor instead.
-
-## How it works
 
 - The Actor's output for each iteration is squashed verbatim and handed to the
   Critic, which inspects the repository with its own tools.
