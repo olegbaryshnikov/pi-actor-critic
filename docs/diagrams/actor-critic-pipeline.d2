@@ -1,0 +1,51 @@
+# pi-actor-critic pipeline: the control loop and its behavior-changing options.
+# Render with TALA (D2's built-in layout engine, d2 >= 0.11):
+#   d2 --layout=tala docs/diagrams/actor-critic-pipeline.d2 docs/diagrams/actor-critic-pipeline.svg
+direction: right
+
+user: "👤 User" {
+	style.fill: "#f1f5f9"
+	style.stroke: "#64748b"
+	style.font-size: 16
+}
+actor: "💻 Actor\nown persistent session" {
+	style.fill: "#dbeafe"
+	style.stroke: "#2563eb"
+	style.font-size: 16
+}
+critic: "🔍 Critic\nown persistent session" {
+	style.fill: "#dcfce7"
+	style.stroke: "#16a34a"
+	style.font-size: 16
+}
+ckpt: "checkpoint (opt-in, TUI)" {
+	style.fill: "#fef9c3"
+	style.stroke: "#ca8a04"
+	style.stroke-dash: 3
+	style.font-size: 15
+}
+done: "loop complete" {
+	style.fill: "#f1f5f9"
+	style.stroke: "#64748b"
+	style.font-size: 15
+}
+
+user -> actor: "task" { style.stroke-width: 3
+	style.font-size: 15 }
+user -> critic: "formulate initial task\n(optional)" { style.stroke-dash: 3
+	style.font-size: 15 }
+user -> critic: "mid-task clarification\n(default; 'actor' target → Actor)" { style.stroke-dash: 3
+	style.font-size: 15 }
+actor -> critic: "iteration output\n(squashed verbatim)" { style.stroke-width: 3
+	style.font-size: 15 }
+actor -> ckpt: "checkpoint on" { style.stroke-dash: 3
+	style.font-size: 15 }
+ckpt -> critic: "answer → Critic only;\nblank/dismiss → continue" { style.stroke-dash: 3
+	style.font-size: 15 }
+critic -> actor: "submit_followup.prompt\n(next iteration, verbatim)" { style.stroke-width: 3
+	style.font-size: 15 }
+critic -> user: "submit_followup.review\n(user only — never Actor)" { style.stroke-dash: 3
+	style.font-size: 15 }
+critic -> done: "finish_task summary\nor maxIterations cap" {
+	style.font-size: 15
+}

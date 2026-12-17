@@ -99,5 +99,5 @@ read or merged in, so a blocked rerun can never inherit an earlier run's pass
 and the aggregates (request counts, concurrency, outcomes) always come from
 this run alone. Every artifact is sanitized before it is persisted.
 
-See [verification.md](verification.md) for the recorded verification status
-of this repository.
+Deterministic tests (`npm test`) cover this harness's scenario selection and
+retry behavior without any network access.

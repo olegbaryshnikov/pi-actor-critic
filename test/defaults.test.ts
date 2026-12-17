@@ -94,9 +94,9 @@ describe("provider-neutral live verification configuration", () => {
 		expect(liveDocs).toContain("LIVE_API_BASE_URL");
 		expect(liveDocs).toContain("LIVE_API_MODEL");
 
-		// The README points at the reference instead of duplicating it.
+		// The README tells contributors how to run the harness.
 		const readme = readFileSync(join(repoRoot, "README.md"), "utf-8");
-		expect(readme).toContain("docs/live-testing.md");
+		expect(readme).toContain("npm run test:live");
 
 		const pkg = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf-8")) as {
 			scripts?: Record<string, string>;
