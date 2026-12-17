@@ -47,6 +47,9 @@ export const PROMPT_PLACEHOLDERS = {
 	critiqueHeader: [],
 	emptyOutputPlaceholder: [],
 	taskFinishedNote: [],
+	// Fixed, context-free question shown by the optional pre-review checkpoint
+	// dialog; no placeholders may appear in it.
+	reviewCheckpointQuestion: [],
 } as const;
 
 export type PromptTemplateKey = keyof typeof PROMPT_PLACEHOLDERS;

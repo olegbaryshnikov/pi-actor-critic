@@ -51,6 +51,7 @@ export interface LocalePromptsSubset {
 	readonly critiqueHeader: string;
 	readonly emptyOutputPlaceholder: string;
 	readonly taskFinishedNote: string;
+	readonly reviewCheckpointQuestion: string;
 }
 
 export interface LocaleMessages {
@@ -68,6 +69,7 @@ export interface LocaleMessages {
 	readonly critiqueHeader: string;
 	readonly emptyOutputPlaceholder: string;
 	readonly taskFinishedNote: string;
+	readonly reviewCheckpointQuestion: string;
 	readonly respondInLanguage: string;
 	readonly criticRespondInLanguage: string;
 	readonly actorFacingLanguageTemplate: string;
@@ -186,6 +188,7 @@ export const LOCALE_DICTIONARIES: Readonly<Record<SupportedLocale, LocaleMessage
 		critiqueHeader: "# Agent critique",
 		emptyOutputPlaceholder: "(no assistant text output)",
 		taskFinishedNote: "Task finished.",
+		reviewCheckpointQuestion: "Anything to add before the Critic reviews?",
 		respondInLanguage: "Respond in English.",
 		criticRespondInLanguage: "Use English as your working language and write review in English.",
 		actorFacingLanguageTemplate: "Write prompt for the other agent in {{language}}.",
@@ -217,6 +220,7 @@ export const LOCALE_DICTIONARIES: Readonly<Record<SupportedLocale, LocaleMessage
 		critiqueHeader: "# Критика агента",
 		emptyOutputPlaceholder: "(нет текстового вывода ассистента)",
 		taskFinishedNote: "Задача завершена.",
+		reviewCheckpointQuestion: "Хочешь что-то добавить перед тем, как Критик проведёт ревью?",
 		respondInLanguage: "Отвечай на русском языке.",
 		criticRespondInLanguage: "Используй русский язык как рабочий и пиши review на русском языке.",
 		actorFacingLanguageTemplate: "Поле prompt для другого агента пиши на языке: {{language}}.",
@@ -248,6 +252,7 @@ export const LOCALE_DICTIONARIES: Readonly<Record<SupportedLocale, LocaleMessage
 		critiqueHeader: "# 代理评审意见",
 		emptyOutputPlaceholder: "(无助手文本输出)",
 		taskFinishedNote: "任务已完成。",
+		reviewCheckpointQuestion: "在 Critic 审查之前，还有什么要补充的吗？",
 		respondInLanguage: "请使用简体中文回复。",
 		criticRespondInLanguage: "请使用简体中文作为工作语言并编写 review。",
 		actorFacingLanguageTemplate: "发给另一个代理的 prompt 请使用{{language}}编写。",
@@ -279,6 +284,7 @@ export const LOCALE_DICTIONARIES: Readonly<Record<SupportedLocale, LocaleMessage
 		critiqueHeader: "# Crítica del agente",
 		emptyOutputPlaceholder: "(sin salida de texto del asistente)",
 		taskFinishedNote: "Tarea terminada.",
+		reviewCheckpointQuestion: "¿Algo que añadir antes de que el Crítico revise?",
 		respondInLanguage: "Responde en español.",
 		criticRespondInLanguage: "Usa el español como idioma de trabajo y escribe review en español.",
 		actorFacingLanguageTemplate: "Escribe prompt para el otro agente en {{language}}.",
@@ -310,6 +316,7 @@ export const LOCALE_DICTIONARIES: Readonly<Record<SupportedLocale, LocaleMessage
 		critiqueHeader: "# Crítica do agente",
 		emptyOutputPlaceholder: "(sem saída de texto do assistente)",
 		taskFinishedNote: "Tarefa concluída.",
+		reviewCheckpointQuestion: "Algo a acrescentar antes de o Crítico revisar?",
 		respondInLanguage: "Responda em português.",
 		criticRespondInLanguage:
 			"Use o português como idioma de trabalho e escreva review em português.",
@@ -342,6 +349,7 @@ export const LOCALE_DICTIONARIES: Readonly<Record<SupportedLocale, LocaleMessage
 		critiqueHeader: "# Critique de l'agent",
 		emptyOutputPlaceholder: "(aucune sortie texte de l'assistant)",
 		taskFinishedNote: "Tâche terminée.",
+		reviewCheckpointQuestion: "Quelque chose à ajouter avant que le Critique n'examine ?",
 		respondInLanguage: "Réponds en français.",
 		criticRespondInLanguage:
 			"Utilise le français comme langue de travail et rédige review en français.",
@@ -374,6 +382,7 @@ export const LOCALE_DICTIONARIES: Readonly<Record<SupportedLocale, LocaleMessage
 		critiqueHeader: "# Agenten-Kritik",
 		emptyOutputPlaceholder: "(keine Textausgabe des Assistenten)",
 		taskFinishedNote: "Aufgabe abgeschlossen.",
+		reviewCheckpointQuestion: "Möchtest du vor dem Review des Kritikers noch etwas hinzufügen?",
 		respondInLanguage: "Antworte auf Deutsch.",
 		criticRespondInLanguage: "Verwende Deutsch als Arbeitssprache und schreibe review auf Deutsch.",
 		actorFacingLanguageTemplate: "Verfasse prompt für den anderen Agenten auf {{language}}.",
@@ -405,6 +414,7 @@ export const LOCALE_DICTIONARIES: Readonly<Record<SupportedLocale, LocaleMessage
 		critiqueHeader: "# エージェントの批評",
 		emptyOutputPlaceholder: "(アシスタントのテキスト出力なし)",
 		taskFinishedNote: "タスクが完了しました。",
+		reviewCheckpointQuestion: "クリティックのレビュー前に追加したいことはありますか？",
 		respondInLanguage: "日本語で応答してください。",
 		criticRespondInLanguage: "作業言語には日本語を使用し、review は日本語で記述してください。",
 		actorFacingLanguageTemplate:
@@ -437,6 +447,7 @@ export const LOCALE_DICTIONARIES: Readonly<Record<SupportedLocale, LocaleMessage
 		critiqueHeader: "# 에이전트 비평",
 		emptyOutputPlaceholder: "(어시스턴트 텍스트 출력 없음)",
 		taskFinishedNote: "작업이 완료되었습니다.",
+		reviewCheckpointQuestion: "비평가의 검토 전에 추가할 내용이 있나요?",
 		respondInLanguage: "한국어로 응답하세요.",
 		criticRespondInLanguage: "작업 언어로 한국어를 사용하고 review는 한국어로 작성하세요.",
 		actorFacingLanguageTemplate:
@@ -469,6 +480,7 @@ export const LOCALE_DICTIONARIES: Readonly<Record<SupportedLocale, LocaleMessage
 		critiqueHeader: "# نقد الوكيل",
 		emptyOutputPlaceholder: "(لا توجد مخرجات نصية من المساعد)",
 		taskFinishedNote: "اكتملت المهمة.",
+		reviewCheckpointQuestion: "هل تريد إضافة شيء قبل أن يراجع الناقد؟",
 		respondInLanguage: "أجب باللغة العربية.",
 		criticRespondInLanguage: "استخدم اللغة العربية كلغة عمل واكتب review باللغة العربية.",
 		actorFacingLanguageTemplate: "اكتب prompt الموجه للوكيل الآخر باللغة: {{language}}.",
@@ -500,6 +512,7 @@ export const LOCALE_DICTIONARIES: Readonly<Record<SupportedLocale, LocaleMessage
 		critiqueHeader: "# एजेंट समीक्षा",
 		emptyOutputPlaceholder: "(सहायक का कोई टेक्स्ट आउटपुट नहीं)",
 		taskFinishedNote: "कार्य पूरा हुआ।",
+		reviewCheckpointQuestion: "आलोचक के रिव्यू से पहले कुछ जोड़ना है?",
 		respondInLanguage: "हिन्दी में उत्तर दें।",
 		criticRespondInLanguage: "कार्य भाषा के रूप में हिन्दी का उपयोग करें और review हिन्दी में लिखें।",
 		actorFacingLanguageTemplate: "दूसरे एजेंट के लिए prompt {{language}} में लिखें।",
@@ -699,6 +712,8 @@ export function resolveLocalizedPrompts(
 	const taskFinishedNote =
 		validated.taskFinishedNote ??
 		getLocaleMessages(actorLanguage ?? criticLanguage).taskFinishedNote;
+	const reviewCheckpointQuestion =
+		validated.reviewCheckpointQuestion ?? criticDict.reviewCheckpointQuestion;
 
 	const criticTaskTemplate = validated.criticTask ?? CRITIC_TASK_TEMPLATES[criticLocale];
 	const criticTask = renderInitialClause(
@@ -784,6 +799,7 @@ export function resolveLocalizedPrompts(
 		critiqueHeader,
 		emptyOutputPlaceholder,
 		taskFinishedNote,
+		reviewCheckpointQuestion,
 	};
 
 	explicitOverridesRegistry.set(resolved, validated);

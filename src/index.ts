@@ -243,6 +243,33 @@ function reportDiagnostic(
 	}
 }
 
+/**
+ * Ask the predefined pre-review question through pi's native text-input
+ * dialog. Returns the user's answer preserved verbatim, or undefined when:
+ * - the mode has no supported interactive text input (print/RPC/JSON) —
+ *   stdin is never touched, so those modes cannot hang;
+ * - the answer is blank (trimming detects emptiness only);
+ * - the dialog was cancelled; or
+ * - the UI failed to open the dialog.
+ */
+async function promptReviewCheckpoint(
+	ctx: ExtensionContext,
+	question: string,
+): Promise<string | undefined> {
+	if (ctx.mode !== "tui") {
+		return undefined;
+	}
+	try {
+		const answer = await ctx.ui.input(question);
+		if (answer === undefined) {
+			return undefined;
+		}
+		return answer.trim().length > 0 ? answer : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 const SUBCOMMANDS = [
 	"status",
 	"on",
@@ -952,6 +979,27 @@ export function createActorCriticExtension(
 				return undefined;
 			}
 
+			// Optional pre-review checkpoint (opt-in): pause right before the
+			// Critic reviews this Actor iteration and let the user add one
+			// clarification. The question and the answer never reach the
+			// Actor; a non-blank answer is routed exclusively to the Critic
+			// with the queued clarifications consumed below. The operation
+			// generation is captured around the dialog so a disable/reset/
+			// shutdown while it is open still cancels the review.
+			let checkpointAnswer: string | undefined;
+			if (config.criticReviewCheckpoint) {
+				const checkpointGeneration = operationGeneration;
+				checkpointAnswer = await promptReviewCheckpoint(
+					ctx,
+					config.prompts.reviewCheckpointQuestion,
+				);
+				if (!isOperationCurrent(checkpointGeneration)) {
+					resetLoopTransientState();
+					updateStatusUi(ctx);
+					return undefined;
+				}
+			}
+
 			const squashedOutput = squashIterationEntries(
 				event.context.contextEntries,
 				iterationStartLeafId,
@@ -964,6 +1012,9 @@ export function createActorCriticExtension(
 
 			const consumedClarifications = pendingClarifications;
 			pendingClarifications = [];
+			if (checkpointAnswer !== undefined) {
+				consumedClarifications.push({ text: checkpointAnswer });
+			}
 
 			const reviewOperationGeneration = operationGeneration;
 

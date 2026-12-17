@@ -95,6 +95,38 @@ function createInitGate(): InitGate {
 	return gate;
 }
 
+// Interactive pre-review checkpoint: a fake TUI text-input layered over the
+// harness's default print-mode UI. Partial `as never` matches the established
+// uiContext pattern used elsewhere in this file; only `input` behaves, the
+// rest are no-ops the plugin may call when hasUI is true.
+function createCheckpointUi(): {
+	readonly ui: never;
+	readonly inputTitles: string[];
+	answerWith(handler: (title: string) => Promise<string | undefined>): void;
+} {
+	const inputTitles: string[] = [];
+	let handler: (title: string) => Promise<string | undefined> = async () => undefined;
+	return {
+		inputTitles,
+		answerWith: (next) => {
+			handler = next;
+		},
+		ui: {
+			input: (title: string) => {
+				inputTitles.push(title);
+				return handler(title);
+			},
+			notify: () => {},
+			setStatus: () => {},
+			setWorkingMessage: () => {},
+			theme: {
+				fg: (_color: string, text: string) => text,
+				bg: (_color: string, text: string) => text,
+			},
+		} as never,
+	};
+}
+
 function getCompletionMessages(session: AgentSession): string[] {
 	return session.sessionManager
 		.getEntries()
@@ -2853,5 +2885,298 @@ export default function (pi: ExtensionAPI): void {
 		expect(secondMessage).not.toContain("clamp(value, min, max)");
 
 		expect(getCompletionMessages(harness.session)).toEqual(["Finished with clarification."]);
+	});
+
+	it("does not open the pre-review checkpoint when the option is off (default)", async () => {
+		const harness = await createHarness();
+		const checkpoint = createCheckpointUi();
+		await harness.session.bindExtensions({ mode: "tui", uiContext: checkpoint.ui });
+
+		let criticCalls = 0;
+		harness.actorFaux.setResponses([() => fauxAssistantMessage("Implemented feature.")]);
+		harness.criticFaux.setResponses([
+			() => {
+				criticCalls += 1;
+				return fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Done." })]);
+			},
+		]);
+
+		await harness.session.prompt("Create feature.");
+
+		// Default is off: no dialog is ever shown and the loop is unaffected.
+		expect(checkpoint.inputTitles).toEqual([]);
+		expect(criticCalls).toBe(1);
+		expect(getCompletionMessages(harness.session)).toEqual(["Done."]);
+	});
+
+	it("routes a non-blank checkpoint answer exclusively to Critic, verbatim, alongside queued clarifications", async () => {
+		const harness = await createHarness({ config: { criticReviewCheckpoint: true } });
+		const checkpoint = createCheckpointUi();
+		await harness.session.bindExtensions({ mode: "tui", uiContext: checkpoint.ui });
+		checkpoint.answerWith(async () => "  padded checkpoint answer  ");
+
+		const actorPromptsSeen: string[][] = [];
+		const criticNewMessages: string[][] = [];
+		let criticUserMessagesSeen = 0;
+		const finishResponse = (context: TranscriptContext) => {
+			const all = getUserMessages(context);
+			criticNewMessages.push(all.slice(criticUserMessagesSeen));
+			criticUserMessagesSeen = all.length;
+			return fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Done." })]);
+		};
+
+		harness.actorFaux.setResponses([
+			(context) => {
+				actorPromptsSeen.push(getUserMessages(context));
+				return fauxAssistantMessage("Implemented feature.");
+			},
+		]);
+		harness.criticFaux.setResponses([finishResponse]);
+
+		// A clarification queued before the loop starts must ride along with the answer.
+		await harness.session.prompt("/critic also note the edge case");
+		await harness.session.prompt("Create feature.");
+
+		// The predefined, context-free question is shown exactly once.
+		expect(checkpoint.inputTitles).toEqual(["Anything to add before the Critic reviews?"]);
+
+		const criticMessage = criticNewMessages[0]?.join("\n") ?? "";
+		// Both the queued clarification and the answer reach the Critic, with the
+		// answer's original text preserved (trimming detects emptiness only).
+		expect(criticMessage).toContain("also note the edge case");
+		expect(criticMessage).toContain("  padded checkpoint answer  ");
+
+		// Exclusive routing: neither the question, the answer, nor the queued
+		// clarification ever appears in Actor's prompt.
+		const actorMessage = actorPromptsSeen[0]?.join("\n") ?? "";
+		expect(actorMessage).not.toContain("Anything to add before the Critic reviews?");
+		expect(actorMessage).not.toContain("padded checkpoint answer");
+		expect(actorMessage).not.toContain("also note the edge case");
+
+		expect(getCompletionMessages(harness.session)).toEqual(["Done."]);
+	});
+
+	it("continues the review without adding a clarification when the checkpoint answer is blank", async () => {
+		const harness = await createHarness({ config: { criticReviewCheckpoint: true } });
+		const checkpoint = createCheckpointUi();
+		await harness.session.bindExtensions({ mode: "tui", uiContext: checkpoint.ui });
+		checkpoint.answerWith(async () => " \t ");
+
+		const criticNewMessages: string[][] = [];
+		let criticUserMessagesSeen = 0;
+		harness.actorFaux.setResponses([() => fauxAssistantMessage("Implemented feature.")]);
+		harness.criticFaux.setResponses([
+			(context) => {
+				const all = getUserMessages(context);
+				criticNewMessages.push(all.slice(criticUserMessagesSeen));
+				criticUserMessagesSeen = all.length;
+				return fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Done." })]);
+			},
+		]);
+
+		await harness.session.prompt("Create feature.");
+
+		// The dialog was shown, but a blank answer is never routed to the Critic.
+		expect(checkpoint.inputTitles).toHaveLength(1);
+		const criticMessage = criticNewMessages[0]?.join("\n") ?? "";
+		expect(criticMessage).not.toContain(" \t ");
+		expect(criticMessage).not.toContain("# User clarification");
+		expect(getCompletionMessages(harness.session)).toEqual(["Done."]);
+	});
+
+	it("continues the review when the checkpoint dialog is cancelled", async () => {
+		const harness = await createHarness({ config: { criticReviewCheckpoint: true } });
+		const checkpoint = createCheckpointUi();
+		await harness.session.bindExtensions({ mode: "tui", uiContext: checkpoint.ui });
+		// Cancelled dialog: pi resolves input() with undefined.
+		checkpoint.answerWith(async () => undefined);
+
+		let criticCalls = 0;
+		harness.actorFaux.setResponses([() => fauxAssistantMessage("Implemented feature.")]);
+		harness.criticFaux.setResponses([
+			() => {
+				criticCalls += 1;
+				return fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Done." })]);
+			},
+		]);
+
+		await harness.session.prompt("Create feature.");
+
+		// A cancelled dialog continues the loop without adding any text — it is
+		// not a task cancellation.
+		expect(checkpoint.inputTitles).toHaveLength(1);
+		expect(criticCalls).toBe(1);
+		expect(getCompletionMessages(harness.session)).toEqual(["Done."]);
+	});
+
+	it("shows exactly one checkpoint per Actor review iteration with the same question, never on drain passes", async () => {
+		const harness = await createHarness({ config: { criticReviewCheckpoint: true } });
+		const checkpoint = createCheckpointUi();
+		await harness.session.bindExtensions({ mode: "tui", uiContext: checkpoint.ui });
+		const answers = ["first addition", "second addition"];
+		checkpoint.answerWith(async () => answers.shift() ?? undefined);
+
+		const gate = createInitGate();
+		const criticNewMessages: string[][] = [];
+		let criticUserMessagesSeen = 0;
+		const captureCritic = (context: TranscriptContext): string[] => {
+			const all = getUserMessages(context);
+			const fresh = all.slice(criticUserMessagesSeen);
+			criticUserMessagesSeen = all.length;
+			criticNewMessages.push(fresh);
+			return fresh;
+		};
+
+		const actorPromptsSeen: string[][] = [];
+		harness.actorFaux.setResponses([
+			(context) => {
+				actorPromptsSeen.push(getUserMessages(context));
+				return fauxAssistantMessage("Step one done.");
+			},
+			(context) => {
+				actorPromptsSeen.push(getUserMessages(context));
+				return fauxAssistantMessage("Step two done.");
+			},
+		]);
+		harness.criticFaux.setResponses([
+			// Settle 1, pass 1 (parks in Critic initialization at the gate):
+			// provisional finish_task while a clarification is still queued.
+			() =>
+				fauxAssistantMessage([
+					fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Premature finish." }),
+				]),
+			// Settle 1, pass 2 (internal drain — must NOT ask again):
+			(context) => {
+				const fresh = captureCritic(context);
+				expect(fresh.join("\n")).toContain("queued during review");
+				return fauxAssistantMessage([
+					fauxToolCall(SUBMIT_FOLLOWUP_TOOL_NAME, { prompt: "Continue with step two." }),
+				]);
+			},
+			// Settle 2, pass 1:
+			(context) => {
+				const fresh = captureCritic(context);
+				expect(fresh.join("\n")).toContain("second addition");
+				return fauxAssistantMessage([
+					fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "All done." }),
+				]);
+			},
+		]);
+
+		const pending = harness.session.prompt("Create step one.");
+		await gate.waitUntilEntered();
+		await harness.session.prompt("queued during review");
+		gate.release();
+		await pending;
+
+		// One dialog per Actor review iteration (two iterations), identical
+		// predefined question each time; the drain pass inside settle 1 did not
+		// open a third dialog.
+		expect(checkpoint.inputTitles).toHaveLength(2);
+		expect(checkpoint.inputTitles[0]).toBe("Anything to add before the Critic reviews?");
+		expect(checkpoint.inputTitles[1]).toBe(checkpoint.inputTitles[0]);
+
+		// The first review got the task plus its answer; the Actor never saw either.
+		expect(criticNewMessages[0]?.join("\n")).toContain("first addition");
+		const actorTwoMessage = actorPromptsSeen[1]?.join("\n") ?? "";
+		expect(actorTwoMessage).not.toContain("first addition");
+		expect(actorTwoMessage).not.toContain("second addition");
+		expect(actorTwoMessage).not.toContain("Anything to add before the Critic reviews?");
+
+		expect(getCompletionMessages(harness.session)).toEqual(["All done."]);
+	});
+
+	it("localizes the checkpoint question with the Critic locale", async () => {
+		const harness = await createHarness({
+			config: { criticReviewCheckpoint: true, criticLanguage: "ru" },
+		});
+		const checkpoint = createCheckpointUi();
+		await harness.session.bindExtensions({ mode: "tui", uiContext: checkpoint.ui });
+		checkpoint.answerWith(async () => undefined);
+
+		harness.actorFaux.setResponses([() => fauxAssistantMessage("Implemented feature.")]);
+		harness.criticFaux.setResponses([
+			fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Done." })]),
+		]);
+
+		await harness.session.prompt("Create feature.");
+
+		expect(checkpoint.inputTitles).toEqual([
+			"Хочешь что-то добавить перед тем, как Критик проведёт ревью?",
+		]);
+		expect(getCompletionMessages(harness.session)).toEqual(["Done."]);
+	});
+
+	it("skips the checkpoint in modes without interactive text input", async () => {
+		for (const mode of ["print", "rpc"] as const) {
+			const harness = await createHarness({ config: { criticReviewCheckpoint: true } });
+			const checkpoint = createCheckpointUi();
+			await harness.session.bindExtensions({ mode, uiContext: checkpoint.ui });
+
+			let criticCalls = 0;
+			harness.actorFaux.setResponses([() => fauxAssistantMessage("Implemented feature.")]);
+			harness.criticFaux.setResponses([
+				() => {
+					criticCalls += 1;
+					return fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Done." })]);
+				},
+			]);
+
+			await harness.session.prompt("Create feature.");
+
+			// No dialog is opened and stdin is never touched in print/RPC modes.
+			expect(checkpoint.inputTitles).toEqual([]);
+			expect(criticCalls).toBe(1);
+			expect(getCompletionMessages(harness.session)).toEqual(["Done."]);
+		}
+	});
+
+	it("cancels the review when the task is disabled while the checkpoint dialog is open", async () => {
+		const harness = await createHarness({ config: { criticReviewCheckpoint: true } });
+		const checkpoint = createCheckpointUi();
+		await harness.session.bindExtensions({ mode: "tui", uiContext: checkpoint.ui });
+
+		let dialogOpened: (() => void) | undefined;
+		const opened = new Promise<void>((resolve) => {
+			dialogOpened = resolve;
+		});
+		let submitAnswer: ((value: string | undefined) => void) | undefined;
+		checkpoint.answerWith(
+			() =>
+				new Promise<string | undefined>((resolve) => {
+					submitAnswer = resolve;
+					dialogOpened?.();
+				}),
+		);
+
+		let actorCalls = 0;
+		let criticCalls = 0;
+		harness.actorFaux.setResponses([
+			() => {
+				actorCalls += 1;
+				return fauxAssistantMessage("Implemented feature.");
+			},
+		]);
+		harness.criticFaux.setResponses([
+			() => {
+				criticCalls += 1;
+				return fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Done." })]);
+			},
+		]);
+
+		const pending = harness.session.prompt("Create feature.");
+		await opened;
+
+		// Disable the whole task while the dialog is open, then answer it.
+		await harness.session.prompt("/actor-critic off");
+		submitAnswer?.("answer after cancel");
+		await pending;
+
+		// Task cancellation wins: no Critic review, no completion, no further work.
+		expect(criticCalls).toBe(0);
+		expect(actorCalls).toBe(1);
+		expect(checkpoint.inputTitles).toHaveLength(1);
+		expect(getCompletionMessages(harness.session)).toEqual([]);
+		expect(getReviewEntries(harness.session)).toEqual([]);
 	});
 });

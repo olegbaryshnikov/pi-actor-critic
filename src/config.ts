@@ -52,6 +52,7 @@ export interface ActorCriticConfig {
 	readonly followupFraming: FollowupFraming;
 	readonly midTaskInputTarget: MidTaskInputTarget;
 	readonly formulateTaskWithCritic: boolean;
+	readonly criticReviewCheckpoint: boolean;
 	readonly maxIterations: number;
 	readonly actorLanguage: SupportedLocale | undefined;
 	readonly criticLanguage: SupportedLocale | undefined;
@@ -66,6 +67,7 @@ export interface PartialActorCriticConfig {
 	readonly followupFraming?: FollowupFraming | undefined;
 	readonly midTaskInputTarget?: MidTaskInputTarget | undefined;
 	readonly formulateTaskWithCritic?: boolean | undefined;
+	readonly criticReviewCheckpoint?: boolean | undefined;
 	readonly maxIterations?: number | undefined;
 	readonly actorLanguage?: string | null | undefined;
 	readonly criticLanguage?: string | null | undefined;
@@ -87,6 +89,7 @@ export const DEFAULT_CONFIG: ActorCriticConfig = {
 	followupFraming: "user",
 	midTaskInputTarget: "critic",
 	formulateTaskWithCritic: false,
+	criticReviewCheckpoint: false,
 	maxIterations: 10,
 	actorLanguage: undefined,
 	criticLanguage: undefined,
@@ -126,6 +129,7 @@ interface RawConfigRecord {
 	readonly followupFraming?: unknown;
 	readonly midTaskInputTarget?: unknown;
 	readonly formulateTaskWithCritic?: unknown;
+	readonly criticReviewCheckpoint?: unknown;
 	readonly maxIterations?: unknown;
 	readonly actorLanguage?: unknown;
 	readonly criticLanguage?: unknown;
@@ -232,6 +236,11 @@ export function parsePartialConfig(
 		throw new Error('Invalid "formulateTaskWithCritic": expected boolean');
 	}
 
+	const criticReviewCheckpoint = record.criticReviewCheckpoint;
+	if (criticReviewCheckpoint !== undefined && typeof criticReviewCheckpoint !== "boolean") {
+		throw new Error('Invalid "criticReviewCheckpoint": expected boolean');
+	}
+
 	const maxIterationsRaw = record.maxIterations;
 	const maxIterations =
 		maxIterationsRaw !== undefined
@@ -271,6 +280,7 @@ export function parsePartialConfig(
 		followupFraming,
 		midTaskInputTarget,
 		formulateTaskWithCritic,
+		criticReviewCheckpoint,
 		maxIterations,
 		actorLanguage,
 		criticLanguage,
@@ -316,6 +326,7 @@ function mergeConfigsWithOptions(
 	let followupFraming = base.followupFraming;
 	let midTaskInputTarget = base.midTaskInputTarget;
 	let formulateTaskWithCritic = base.formulateTaskWithCritic;
+	let criticReviewCheckpoint = base.criticReviewCheckpoint;
 	let maxIterations = base.maxIterations;
 	let actorLanguage = base.actorLanguage;
 	let criticLanguage = base.criticLanguage;
@@ -339,6 +350,9 @@ function mergeConfigsWithOptions(
 		}
 		if (layer.formulateTaskWithCritic !== undefined) {
 			formulateTaskWithCritic = layer.formulateTaskWithCritic;
+		}
+		if (layer.criticReviewCheckpoint !== undefined) {
+			criticReviewCheckpoint = layer.criticReviewCheckpoint;
 		}
 		if (layer.maxIterations !== undefined) {
 			maxIterations = parseNonNegativeInt(layer.maxIterations, "maxIterations");
@@ -378,6 +392,7 @@ function mergeConfigsWithOptions(
 		followupFraming,
 		midTaskInputTarget,
 		formulateTaskWithCritic,
+		criticReviewCheckpoint,
 		maxIterations,
 		actorLanguage,
 		criticLanguage,
