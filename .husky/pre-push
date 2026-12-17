@@ -1,0 +1,6 @@
+if [ -d "$HOME/.local/node22/bin" ]; then
+	export PATH="$HOME/.local/node22/bin:$PATH"
+fi
+
+npm run check
+npm test

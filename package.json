@@ -1,0 +1,55 @@
+{
+	"name": "pi-actor-critic",
+	"version": "0.1.0",
+	"description": "Minimalist Actor-Critic loop extension for pi-coding-agent with two persistent continuous sessions.",
+	"type": "module",
+	"license": "MIT",
+	"keywords": ["pi-package", "coding-agent", "actor-critic", "extension", "ai", "agent"],
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/olegbaryshnikov/pi-actor-critic.git"
+	},
+	"engines": {
+		"node": ">=22.19.0"
+	},
+	"exports": {
+		".": "./src/index.ts"
+	},
+	"pi": {
+		"extensions": ["./src/index.ts"]
+	},
+	"scripts": {
+		"prepare": "husky",
+		"format": "biome format --write .",
+		"lint": "biome lint .",
+		"check": "biome check . && npm run typecheck",
+		"check:fix": "biome check --write . && npm run typecheck",
+		"typecheck": "tsc --noEmit",
+		"test": "vitest run",
+		"test:watch": "vitest",
+		"test:live": "node test/live/verify-openai-compatible.ts"
+	},
+	"lint-staged": {
+		"*.{ts,js,mjs,cjs,json}": ["biome check --write --no-errors-on-unmatched"]
+	},
+	"peerDependencies": {
+		"@earendil-works/pi-agent-core": "*",
+		"@earendil-works/pi-ai": "*",
+		"@earendil-works/pi-coding-agent": "*",
+		"@earendil-works/pi-tui": "*",
+		"typebox": "*"
+	},
+	"devDependencies": {
+		"@biomejs/biome": "1.9.4",
+		"@earendil-works/pi-agent-core": "1.9.0",
+		"@earendil-works/pi-ai": "1.9.0",
+		"@earendil-works/pi-coding-agent": "1.9.0",
+		"@earendil-works/pi-tui": "1.9.0",
+		"@types/node": "22.19.19",
+		"husky": "9.1.7",
+		"lint-staged": "16.1.2",
+		"typebox": "1.3.27",
+		"typescript": "5.8.3",
+		"vitest": "4.1.12"
+	}
+}
