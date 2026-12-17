@@ -89,10 +89,14 @@ describe("provider-neutral live verification configuration", () => {
 		}
 	});
 
-	it("documents the provider-neutral live suite in the README and package scripts", () => {
+	it("documents the provider-neutral live suite in docs and package scripts", () => {
+		const liveDocs = readFileSync(join(repoRoot, "docs", "live-testing.md"), "utf-8");
+		expect(liveDocs).toContain("LIVE_API_BASE_URL");
+		expect(liveDocs).toContain("LIVE_API_MODEL");
+
+		// The README points at the reference instead of duplicating it.
 		const readme = readFileSync(join(repoRoot, "README.md"), "utf-8");
-		expect(readme).toContain("LIVE_API_BASE_URL");
-		expect(readme).toContain("LIVE_API_MODEL");
+		expect(readme).toContain("docs/live-testing.md");
 
 		const pkg = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf-8")) as {
 			scripts?: Record<string, string>;
