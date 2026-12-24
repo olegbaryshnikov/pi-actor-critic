@@ -22,19 +22,17 @@ import {
 	createAgentSession,
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { CONFIG_FILE_NAME, type ConfigFile } from "../src/config.ts";
+import { FINISH_TOOL, FOLLOWUP_TOOL } from "../src/core/decision.ts";
+import { createActorCriticExtension } from "../src/index.ts";
+import { STATE_ENTRY } from "../src/loop.ts";
 import {
-	COMPLETION_ENTRY_TYPE,
-	CONFIG_FILE_NAME,
-	CRITIQUE_MESSAGE_TYPE,
-	type CompletionEntryData,
-	FINISH_TASK_TOOL_NAME,
-	type PartialActorCriticConfig,
-	REVIEW_ENTRY_TYPE,
-	type ReviewEntryData,
-	STATE_ENTRY_TYPE,
-	SUBMIT_FOLLOWUP_TOOL_NAME,
-	createActorCriticExtension,
-} from "../src/index.ts";
+	COMPLETION_ENTRY,
+	CRITIQUE_MESSAGE,
+	type CompletionEntry,
+	REVIEW_ENTRY,
+	type ReviewEntry,
+} from "../src/view.ts";
 
 // -----------------------------------------------------------------------------
 // Lifecycle barrier: park a Critic session initialization on an explicit gate.
@@ -127,6 +125,8 @@ function createCheckpointUi(): {
 			notify: () => {},
 			setStatus: () => {},
 			setWorkingMessage: () => {},
+			setWidget: () => {},
+			onTerminalInput: () => () => {},
 			theme: {
 				fg: (_color: string, text: string) => text,
 				bg: (_color: string, text: string) => text,
@@ -138,15 +138,17 @@ function createCheckpointUi(): {
 function getCompletionMessages(session: AgentSession): string[] {
 	return session.sessionManager
 		.getEntries()
-		.filter((entry) => entry.type === "custom" && entry.customType === COMPLETION_ENTRY_TYPE)
-		.map((entry) => (entry.type === "custom" ? (entry.data as CompletionEntryData).message : ""));
+		.filter((entry) => entry.type === "custom" && entry.customType === COMPLETION_ENTRY)
+		.map((entry) => (entry.type === "custom" ? (entry.data as CompletionEntry).message : ""));
 }
 
-function getReviewEntries(session: AgentSession): ReviewEntryData[] {
+function getReviewEntries(session: AgentSession): ReviewEntry[] {
 	return session.sessionManager
 		.getEntries()
-		.filter((entry) => entry.type === "custom" && entry.customType === REVIEW_ENTRY_TYPE)
-		.map((entry) => (entry.type === "custom" ? (entry.data as ReviewEntryData) : { review: "" }));
+		.filter((entry) => entry.type === "custom" && entry.customType === REVIEW_ENTRY)
+		.map((entry) =>
+			entry.type === "custom" ? (entry.data as ReviewEntry) : { review: "", iteration: 0 },
+		);
 }
 
 function getMessageText(message: Message): string {
@@ -164,7 +166,7 @@ function getUserMessages(context: TranscriptContext): string[] {
 }
 
 interface HarnessOptions {
-	readonly config?: PartialActorCriticConfig | undefined;
+	readonly config?: ConfigFile | undefined;
 	readonly persistentSession?: boolean | undefined;
 	readonly existingSessionFile?: string | undefined;
 	readonly cwd?: string | undefined;
@@ -222,7 +224,7 @@ describe("pi-actor-critic end-to-end integration", () => {
 			cacheWarming: "off",
 		});
 
-		const effectiveProgrammaticConfig: PartialActorCriticConfig = {
+		const effectiveProgrammaticConfig: ConfigFile = {
 			...(options?.useSameModelForCritic ? {} : { criticModel: "faux-critic/critic-v1" }),
 			...options?.config,
 		};
@@ -362,7 +364,7 @@ describe("pi-actor-critic end-to-end integration", () => {
 				expect(lastToolMsg?.role).toBe("toolResult");
 				expect(lastToolMsg ? getMessageText(lastToolMsg) : "").toContain("return a + b;");
 				return fauxAssistantMessage([
-					fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Verified calc.mjs returns a + b" }),
+					fauxToolCall(FINISH_TOOL, { summary: "Verified calc.mjs returns a + b" }),
 				]);
 			},
 		]);
@@ -401,18 +403,16 @@ describe("pi-actor-critic end-to-end integration", () => {
 		const usageEntries = entries.filter((e) => e.type === "usage" && e.kind === "critic");
 		expect(usageEntries.length).toBeGreaterThan(0);
 
-		const stateEntries = entries.filter(
-			(e) => e.type === "custom" && e.customType === STATE_ENTRY_TYPE,
-		);
+		const stateEntries = entries.filter((e) => e.type === "custom" && e.customType === STATE_ENTRY);
 		expect(stateEntries.length).toBeGreaterThan(0);
 		for (const stateEntry of stateEntries) {
 			expect(JSON.stringify(stateEntry)).not.toContain(task);
 		}
 	});
 
-	it("frames Critic follow-ups explicitly as agent critique when followupFormat is 'critique'", async () => {
+	it("frames Critic follow-ups explicitly as agent critique when followupAs is 'critique'", async () => {
 		const harness = await createHarness({
-			config: { followupFormat: "critique" },
+			config: { followupAs: "critique" },
 		});
 
 		const actorPromptsSeen: string[][] = [];
@@ -427,7 +427,7 @@ describe("pi-actor-critic end-to-end integration", () => {
 
 		harness.criticFaux.setResponses([
 			() => fauxAssistantMessage("Validate that input is a finite number."),
-			() => fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, {})]),
+			() => fauxAssistantMessage([fauxToolCall(FINISH_TOOL, {})]),
 		]);
 
 		await harness.session.prompt("Implement validatePort(port).");
@@ -437,7 +437,7 @@ describe("pi-actor-critic end-to-end integration", () => {
 		);
 
 		const customCritiques = harness.session.messages.filter(
-			(m) => m.role === "custom" && m.customType === CRITIQUE_MESSAGE_TYPE,
+			(m) => m.role === "custom" && m.customType === CRITIQUE_MESSAGE,
 		);
 		expect(customCritiques.length).toBe(1);
 	});
@@ -497,7 +497,7 @@ describe("pi-actor-critic end-to-end integration", () => {
 			},
 			(ctx) => {
 				criticUserTurns.push(getUserMessages(ctx));
-				return fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, {})]);
+				return fauxAssistantMessage([fauxToolCall(FINISH_TOOL, {})]);
 			},
 		]);
 
@@ -522,7 +522,7 @@ describe("pi-actor-critic end-to-end integration", () => {
 
 		const harness = await createHarness({
 			cwd,
-			config: { criticFormulatesTask: true },
+			config: { criticFirst: true },
 		});
 
 		const actorUserTurns: string[][] = [];
@@ -541,7 +541,7 @@ describe("pi-actor-critic end-to-end integration", () => {
 				criticUserTurns.push(getUserMessages(ctx));
 				return fauxAssistantMessage([fauxToolCall("read", { path: "index.js" })]);
 			},
-			() => fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, {})]),
+			() => fauxAssistantMessage([fauxToolCall(FINISH_TOOL, {})]),
 		]);
 
 		harness.actorFaux.setResponses([
@@ -574,9 +574,7 @@ describe("pi-actor-critic end-to-end integration", () => {
 		const harness1 = await createHarness({ persistentSession: true });
 
 		harness1.actorFaux.setResponses([() => fauxAssistantMessage("Implemented part 1.")]);
-		harness1.criticFaux.setResponses([
-			() => fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, {})]),
-		]);
+		harness1.criticFaux.setResponses([() => fauxAssistantMessage([fauxToolCall(FINISH_TOOL, {})])]);
 
 		await harness1.session.prompt("Do part 1");
 
@@ -586,7 +584,7 @@ describe("pi-actor-critic end-to-end integration", () => {
 
 		const stateEntry = harness1.session.sessionManager
 			.getEntries()
-			.find((e) => e.type === "custom" && e.customType === STATE_ENTRY_TYPE);
+			.find((e) => e.type === "custom" && e.customType === STATE_ENTRY);
 		expect(stateEntry?.type).toBe("custom");
 		const savedCriticFile =
 			stateEntry?.type === "custom"
@@ -611,7 +609,7 @@ describe("pi-actor-critic end-to-end integration", () => {
 		harness2.criticFaux.setResponses([
 			(ctx) => {
 				criticTurnsAfterResume.push(getUserMessages(ctx));
-				return fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, {})]);
+				return fauxAssistantMessage([fauxToolCall(FINISH_TOOL, {})]);
 			},
 		]);
 
@@ -625,9 +623,9 @@ describe("pi-actor-critic end-to-end integration", () => {
 		expect(criticTurnsAfterResume[0]?.[1]).not.toContain("Do part 1");
 	});
 
-	it("respects maxCriticRounds cap and supports runtime slash commands", async () => {
+	it("respects maxRounds cap and supports runtime slash commands", async () => {
 		const harness = await createHarness({
-			config: { maxCriticRounds: 1 },
+			config: { maxRounds: 1 },
 			useSameModelForCritic: true,
 		});
 
@@ -646,19 +644,19 @@ describe("pi-actor-critic end-to-end integration", () => {
 				actorCalls += 1;
 				return fauxAssistantMessage("Attempt 2.");
 			},
-			// Critic Review 2 -> asks for another follow-up, but maxCriticRounds=1 stops the loop!
+			// Critic Review 2 -> asks for another follow-up, but maxRounds=1 stops the loop!
 			() => fauxAssistantMessage("One more tweak."),
 		]);
 
-		await harness.session.prompt("/actor-critic followup critique");
+		await harness.session.prompt("/actor-critic followupAs critique");
 		await harness.session.prompt("Solve task");
 
 		expect(actorCalls).toBe(2);
 		const critiques = harness.session.messages.filter(
-			(m) => m.role === "custom" && m.customType === CRITIQUE_MESSAGE_TYPE,
+			(m) => m.role === "custom" && m.customType === CRITIQUE_MESSAGE,
 		);
 		expect(critiques.length).toBe(1);
-		// Reaching maxCriticRounds must NOT emit a completion entry
+		// Reaching maxRounds must NOT emit a completion entry
 		expect(getCompletionMessages(harness.session)).toEqual([]);
 
 		// Disabling via /actor-critic off skips Critic completely on subsequent prompts
@@ -696,10 +694,10 @@ describe("pi-actor-critic end-to-end integration", () => {
 
 		expect(helpOutput).toContain("--actor-critic");
 		expect(helpOutput).toContain("--no-actor-critic");
-		expect(helpOutput).toContain("--followup-format");
-		expect(helpOutput).toContain("--mid-task-recipient");
-		expect(helpOutput).toContain("--formulate-task");
-		expect(helpOutput).toContain("--max-critic-rounds");
+		expect(helpOutput).toContain("--followup-as");
+		expect(helpOutput).toContain("--mid-task-input");
+		expect(helpOutput).toContain("--critic-first");
+		expect(helpOutput).toContain("--max-rounds");
 		expect(helpOutput).toContain("--actor-language");
 		expect(helpOutput).toContain("--critic-language");
 		expect(helpOutput).toContain("--critic-model");
@@ -733,7 +731,7 @@ describe("pi-actor-critic end-to-end integration", () => {
 				return fauxAssistantMessage("Ensure output is converted to uppercase.");
 			},
 			// Critic Turn 2: concludes task
-			() => fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, {})]),
+			() => fauxAssistantMessage([fauxToolCall(FINISH_TOOL, {})]),
 		]);
 
 		await harness.session.prompt("Build formatter.");
@@ -830,7 +828,7 @@ export default function (pi: ExtensionAPI): void {
 			config: {
 				actorLanguage: "en-US",
 				criticLanguage: "ru-RU",
-				followupFormat: "critique",
+				followupAs: "critique",
 			},
 		});
 
@@ -891,7 +889,7 @@ export default function (pi: ExtensionAPI): void {
 			// Critic Iteration 2: receives ONLY `# Его вывод` + verbatim iter 2 output, then finishes
 			(ctx) => {
 				criticUserTurns.push(getUserMessages(ctx));
-				return fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, {})]);
+				return fauxAssistantMessage([fauxToolCall(FINISH_TOOL, {})]);
 			},
 		]);
 
@@ -927,8 +925,8 @@ export default function (pi: ExtensionAPI): void {
 		expect(criticSecondMsg).not.toContain("English");
 
 		// 5. Runtime /actor-critic language commands update recipient headers dynamically without re-injecting task/language setup
-		await harness.session.prompt("/actor-critic actor-lang es-MX");
-		await harness.session.prompt("/actor-critic critic-lang de-DE");
+		await harness.session.prompt("/actor-critic actorLanguage es-MX");
+		await harness.session.prompt("/actor-critic criticLanguage de-DE");
 		harness.actorFaux.setResponses([
 			() => fauxAssistantMessage("Iter 1 after runtime lang switch."),
 			(ctx) => {
@@ -941,7 +939,7 @@ export default function (pi: ExtensionAPI): void {
 				criticUserTurns.push(getUserMessages(ctx));
 				return fauxAssistantMessage("Validate empty string input.");
 			},
-			() => fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, {})]),
+			() => fauxAssistantMessage([fauxToolCall(FINISH_TOOL, {})]),
 		]);
 		await harness.session.prompt("Handle empty string.");
 
@@ -953,12 +951,12 @@ export default function (pi: ExtensionAPI): void {
 		expect(actorUserTurns[2]?.[3]).toBe("# Crítica del agente\nValidate empty string input.");
 	});
 
-	it("supports mixed-language Critic task formulation (criticFormulatesTask: true) across initial and follow-up tasks", async () => {
+	it("supports mixed-language Critic task formulation (criticFirst: true) across initial and follow-up tasks", async () => {
 		const harness = await createHarness({
 			config: {
 				actorLanguage: "en",
 				criticLanguage: "ru",
-				criticFormulatesTask: true,
+				criticFirst: true,
 			},
 		});
 
@@ -974,7 +972,7 @@ export default function (pi: ExtensionAPI): void {
 			// Task 1, Critic Review
 			(ctx) => {
 				criticUserTurns.push(getUserMessages(ctx));
-				return fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, {})]);
+				return fauxAssistantMessage([fauxToolCall(FINISH_TOOL, {})]);
 			},
 			// Task 2 (subsequent idle prompt in same continuous session), Critic Formulate
 			(ctx) => {
@@ -984,7 +982,7 @@ export default function (pi: ExtensionAPI): void {
 			// Task 2, Critic Review
 			(ctx) => {
 				criticUserTurns.push(getUserMessages(ctx));
-				return fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, {})]);
+				return fauxAssistantMessage([fauxToolCall(FINISH_TOOL, {})]);
 			},
 		]);
 
@@ -1054,7 +1052,7 @@ export default function (pi: ExtensionAPI): void {
 
 		const stateEntries = harness.session.sessionManager
 			.getEntries()
-			.filter((e) => e.type === "custom" && e.customType === STATE_ENTRY_TYPE);
+			.filter((e) => e.type === "custom" && e.customType === STATE_ENTRY);
 		const lastState = stateEntries[stateEntries.length - 1];
 		expect(lastState?.type).toBe("custom");
 		const stateData =
@@ -1064,9 +1062,9 @@ export default function (pi: ExtensionAPI): void {
 		expect(stateData?.lastOutcome).toBe("inconclusive");
 		expect(stateData?.lastError).toMatch(/without calling submit_followup or finish_task/);
 
-		// Also verify criticFormulatesTask: true when Critic emits empty output without finish_task
+		// Also verify criticFirst: true when Critic emits empty output without finish_task
 		const formulateHarness = await createHarness({
-			config: { criticFormulatesTask: true },
+			config: { criticFirst: true },
 		});
 		let formulateActorCalls = 0;
 		formulateHarness.actorFaux.setResponses([
@@ -1084,12 +1082,12 @@ export default function (pi: ExtensionAPI): void {
 		expect(getCompletionMessages(formulateHarness.session)).toEqual([]);
 		expect(
 			formulateHarness.session.messages.some(
-				(m) => m.role === "custom" && m.customType === CRITIQUE_MESSAGE_TYPE,
+				(m) => m.role === "custom" && m.customType === CRITIQUE_MESSAGE,
 			),
 		).toBe(false);
 		const formulateStates = formulateHarness.session.sessionManager
 			.getEntries()
-			.filter((e) => e.type === "custom" && e.customType === STATE_ENTRY_TYPE);
+			.filter((e) => e.type === "custom" && e.customType === STATE_ENTRY);
 		const lastFormulateState = formulateStates[formulateStates.length - 1];
 		const formulateData =
 			lastFormulateState?.type === "custom"
@@ -1104,7 +1102,7 @@ export default function (pi: ExtensionAPI): void {
 			config: {
 				actorLanguage: "en",
 				criticLanguage: "en",
-				followupFormat: "critique",
+				followupAs: "critique",
 			},
 		});
 
@@ -1131,7 +1129,7 @@ export default function (pi: ExtensionAPI): void {
 				criticPromptsSeen.push(getUserMessages(ctx));
 				return fauxAssistantMessage(wsCriticFollowUp);
 			},
-			() => fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, {})]),
+			() => fauxAssistantMessage([fauxToolCall(FINISH_TOOL, {})]),
 		]);
 
 		await harness.session.prompt(wsTask);
@@ -1184,7 +1182,7 @@ export default function (pi: ExtensionAPI): void {
 				},
 				(ctx) => {
 					criticTurns.push(getUserMessages(ctx));
-					return fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, {})]);
+					return fauxAssistantMessage([fauxToolCall(FINISH_TOOL, {})]);
 				},
 			]);
 
@@ -1196,7 +1194,7 @@ export default function (pi: ExtensionAPI): void {
 
 			const statesAfterTask1 = harness.session.sessionManager
 				.getEntries()
-				.filter((e) => e.type === "custom" && e.customType === STATE_ENTRY_TYPE);
+				.filter((e) => e.type === "custom" && e.customType === STATE_ENTRY);
 			const state1 = statesAfterTask1[statesAfterTask1.length - 1];
 			const state1Data =
 				state1?.type === "custom"
@@ -1213,8 +1211,8 @@ export default function (pi: ExtensionAPI): void {
 			expect(actorTurns[1]?.[1]).toBe("Implement task TWO");
 			expect(criticTurns).toHaveLength(0);
 
-			// 3. Correct Critic configuration via /actor-critic model and run Task 3
-			await harness.session.prompt("/actor-critic model faux-critic/critic-v1");
+			// 3. Correct Critic configuration via /actor-critic criticModel and run Task 3
+			await harness.session.prompt("/actor-critic criticModel faux-critic/critic-v1");
 			await harness.session.prompt("Implement task THREE");
 
 			// Actor ran Task 3 + Critic's follow-up
@@ -1228,7 +1226,7 @@ export default function (pi: ExtensionAPI): void {
 
 			const statesAfterTask3 = harness.session.sessionManager
 				.getEntries()
-				.filter((e) => e.type === "custom" && e.customType === STATE_ENTRY_TYPE);
+				.filter((e) => e.type === "custom" && e.customType === STATE_ENTRY);
 			const state3 = statesAfterTask3[statesAfterTask3.length - 1];
 			const state3Data =
 				state3?.type === "custom"
@@ -1238,13 +1236,13 @@ export default function (pi: ExtensionAPI): void {
 			expect(state3Data?.lastError).toBeUndefined();
 
 			// Also verify runtime execution exceptions inside session.prompt (e.g. unauthenticated built-in provider)
-			await harness.session.prompt("/actor-critic model anthropic/claude-sonnet-4-6");
+			await harness.session.prompt("/actor-critic criticModel anthropic/claude-sonnet-4-6");
 			harness.actorFaux.setResponses([() => fauxAssistantMessage("Actor output for task FOUR.")]);
 			await harness.session.prompt("Implement task FOUR");
 
 			const statesAfterTask4 = harness.session.sessionManager
 				.getEntries()
-				.filter((e) => e.type === "custom" && e.customType === STATE_ENTRY_TYPE);
+				.filter((e) => e.type === "custom" && e.customType === STATE_ENTRY);
 			const state4 = statesAfterTask4[statesAfterTask4.length - 1];
 			const state4Data =
 				state4?.type === "custom"
@@ -1257,12 +1255,12 @@ export default function (pi: ExtensionAPI): void {
 		}
 	});
 
-	it("recovers cleanly from Critic exceptions in criticFormulatesTask mode without claiming completion or replaying failed queries", async () => {
+	it("recovers cleanly from Critic exceptions in criticFirst mode without claiming completion or replaying failed queries", async () => {
 		const stderrSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 		try {
 			const harness = await createHarness({
 				config: {
-					criticFormulatesTask: true,
+					criticFirst: true,
 					criticModel: "missing-provider/nonexistent-model",
 				},
 			});
@@ -1284,7 +1282,7 @@ export default function (pi: ExtensionAPI): void {
 				},
 				(ctx) => {
 					criticTurns.push(getUserMessages(ctx));
-					return fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, {})]);
+					return fauxAssistantMessage([fauxToolCall(FINISH_TOOL, {})]);
 				},
 			]);
 
@@ -1296,7 +1294,7 @@ export default function (pi: ExtensionAPI): void {
 			expect(getCompletionMessages(harness.session)).toEqual([]);
 			expect(
 				harness.session.messages.some(
-					(m) => m.role === "custom" && m.customType === CRITIQUE_MESSAGE_TYPE,
+					(m) => m.role === "custom" && m.customType === CRITIQUE_MESSAGE,
 				),
 			).toBe(false);
 
@@ -1304,8 +1302,8 @@ export default function (pi: ExtensionAPI): void {
 			await harness.session.prompt("Formulate query TWO before fix");
 			expect(actorTurns).toHaveLength(0);
 
-			// 3. Fix Critic model via /actor-critic model and submit Query 3
-			await harness.session.prompt("/actor-critic model faux-critic/critic-v1");
+			// 3. Fix Critic model via /actor-critic criticModel and submit Query 3
+			await harness.session.prompt("/actor-critic criticModel faux-critic/critic-v1");
 			await harness.session.prompt("Formulate query THREE");
 
 			expect(actorTurns).toHaveLength(1);
@@ -1366,6 +1364,8 @@ export default function (pi: ExtensionAPI): void {
 					},
 					setStatus: () => {},
 					setWorkingMessage: () => {},
+					setWidget: () => {},
+					onTerminalInput: () => () => {},
 					theme: {
 						fg: (_color: string, text: string) => text,
 						bg: (_color: string, text: string) => text,
@@ -1383,11 +1383,11 @@ export default function (pi: ExtensionAPI): void {
 			);
 
 			// Changing another setting via /actor-critic preserves restored lastOutcome and lastError
-			await session2.session.prompt("/actor-critic max 4");
+			await session2.session.prompt("/actor-critic maxRounds 4");
 			notifications.length = 0;
 			await session2.session.prompt("/actor-critic status");
 			const updatedStatus = notifications.find((n) => n.message.includes("lastOutcome:"));
-			expect(updatedStatus?.message).toContain("maxCriticRounds: 4");
+			expect(updatedStatus?.message).toContain("maxRounds: 4");
 			expect(updatedStatus?.message).toContain("lastOutcome: error");
 			expect(updatedStatus?.message).toContain(
 				'lastError: Critic model "missing-provider/nonexistent-model" could not be resolved',
@@ -1472,10 +1472,10 @@ export default function (pi: ExtensionAPI): void {
 		expect(reviewRun.stderr).not.toContain("[Critic]");
 		expect(reviewRun.stderr).not.toContain("Task finished");
 
-		// 2. criticFormulatesTask mode in `pi -p`: Critic fails before Actor -> stdout stays empty (never claims completion) and stderr visibly reports failure
+		// 2. criticFirst mode in `pi -p`: Critic fails before Actor -> stdout stays empty (never claims completion) and stderr visibly reports failure
 		const formulateRun = spawnSync(
 			process.execPath,
-			[...baseArgs, "--formulate-task", "--", "Run print-mode formulated task"],
+			[...baseArgs, "--critic-first", "--", "Run print-mode formulated task"],
 			{
 				cwd: workDir,
 				encoding: "utf-8",
@@ -1526,7 +1526,7 @@ export default function (pi: ExtensionAPI): void {
 		writeFileSync(
 			join(agentDir, CONFIG_FILE_NAME),
 			JSON.stringify({
-				followupFormat: "critique",
+				followupAs: "critique",
 				actorLanguage: "en",
 				criticLanguage: "ru",
 				prompts: {
@@ -1581,11 +1581,11 @@ export default function (pi: ExtensionAPI): void {
 			},
 			(ctx) => {
 				criticPrompts.push(getUserMessages(ctx));
-				return fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, {})]);
+				return fauxAssistantMessage([fauxToolCall(FINISH_TOOL, {})]);
 			},
 			(ctx) => {
 				criticPrompts.push(getUserMessages(ctx));
-				return fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, {})]);
+				return fauxAssistantMessage([fauxToolCall(FINISH_TOOL, {})]);
 			},
 		]);
 
@@ -1646,6 +1646,8 @@ export default function (pi: ExtensionAPI): void {
 				},
 				setStatus: () => {},
 				setWorkingMessage: () => {},
+				setWidget: () => {},
+				onTerminalInput: () => () => {},
 				theme: mockTheme,
 			} as never,
 		});
@@ -1655,7 +1657,7 @@ export default function (pi: ExtensionAPI): void {
 			if (
 				event.type === "entry_appended" &&
 				event.entry.type === "custom" &&
-				event.entry.customType === COMPLETION_ENTRY_TYPE
+				event.entry.customType === COMPLETION_ENTRY
 			) {
 				appendedCompletionEntries.push(event.entry);
 			}
@@ -1682,7 +1684,7 @@ export default function (pi: ExtensionAPI): void {
 				]),
 			() =>
 				fauxAssistantMessage([
-					fauxToolCall(FINISH_TASK_TOOL_NAME, {
+					fauxToolCall(FINISH_TOOL, {
 						summary: "Alle Prüfungen bestanden.",
 					}),
 				]),
@@ -1692,7 +1694,7 @@ export default function (pi: ExtensionAPI): void {
 					fauxText("Inspecting status.txt again..."),
 					fauxToolCall("read", { path: "status.txt" }),
 				]),
-			() => fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "   " })]),
+			() => fauxAssistantMessage([fauxToolCall(FINISH_TOOL, { summary: "   " })]),
 		]);
 
 		await reviewHarness.session.prompt("Prüfe Aufgabe 1");
@@ -1703,8 +1705,7 @@ export default function (pi: ExtensionAPI): void {
 		expect(tuiNotifications).toEqual([]);
 
 		// Verify registered EntryRenderer renders `[Critic]` + summary and NEVER earlier inspection commentary
-		const entryRenderer =
-			reviewHarness.session.extensionRunner.getEntryRenderer(COMPLETION_ENTRY_TYPE);
+		const entryRenderer = reviewHarness.session.extensionRunner.getEntryRenderer(COMPLETION_ENTRY);
 		expect(entryRenderer).toBeDefined();
 		const renderedComponent = entryRenderer?.(
 			appendedCompletionEntries[0] as never,
@@ -1729,11 +1730,11 @@ export default function (pi: ExtensionAPI): void {
 			"Aufgabe abgeschlossen.",
 		]);
 
-		// 2. Immediate completion during initial task formulation (`criticFormulatesTask: true`) in interactive TUI mode
+		// 2. Immediate completion during initial task formulation (`criticFirst: true`) in interactive TUI mode
 		const formulateHarness = await createHarness({
 			cwd,
 			config: {
-				criticFormulatesTask: true,
+				criticFirst: true,
 				criticLanguage: "ru",
 			},
 		});
@@ -1746,6 +1747,8 @@ export default function (pi: ExtensionAPI): void {
 				},
 				setStatus: () => {},
 				setWorkingMessage: () => {},
+				setWidget: () => {},
+				onTerminalInput: () => () => {},
 				theme: mockTheme,
 			} as never,
 		});
@@ -1769,7 +1772,7 @@ export default function (pi: ExtensionAPI): void {
 			},
 			() =>
 				fauxAssistantMessage([
-					fauxToolCall(FINISH_TASK_TOOL_NAME, {
+					fauxToolCall(FINISH_TOOL, {
 						summary: "Ничего менять не требуется: status.txt уже готов.",
 					}),
 				]),
@@ -1778,7 +1781,7 @@ export default function (pi: ExtensionAPI): void {
 				formulateCriticPrompts.push(getUserMessages(ctx));
 				return fauxAssistantMessage("Update status.txt.");
 			},
-			() => fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, {})]),
+			() => fauxAssistantMessage([fauxToolCall(FINISH_TOOL, {})]),
 		]);
 
 		await formulateHarness.session.prompt("Нужно ли менять status.txt?");
@@ -1899,14 +1902,14 @@ export default function (pi: ExtensionAPI): void {
 		expect(reviewRun.stderr.trim()).toBe("[Critic] Print completion summary delivered.");
 		expect(reviewRun.stderr).not.toContain("Earlier inspection commentary");
 
-		// 2. Immediate initial task-formulation completion in `pi -p` (`--formulate-task`): Actor skipped, Critic summary delivered once on stderr
+		// 2. Immediate initial task-formulation completion in `pi -p` (`--critic-first`): Actor skipped, Critic summary delivered once on stderr
 		const formulateRun = spawnSync(
 			process.execPath,
 			[
 				...baseArgs,
 				"--critic-model",
 				"faux-critic-summary/critic-v1",
-				"--formulate-task",
+				"--critic-first",
 				"--",
 				"Check whether info.txt needs changes",
 			],
@@ -1931,7 +1934,7 @@ export default function (pi: ExtensionAPI): void {
 				"faux-critic-fallback/critic-v1",
 				"--critic-language",
 				"ru",
-				"--formulate-task",
+				"--critic-first",
 				"--",
 				"Check fallback note",
 			],
@@ -1960,7 +1963,7 @@ export default function (pi: ExtensionAPI): void {
 			config: {
 				actorLanguage: "en",
 				criticLanguage: "ru",
-				followupFormat: "user",
+				followupAs: "user",
 			},
 		});
 
@@ -1977,6 +1980,8 @@ export default function (pi: ExtensionAPI): void {
 				},
 				setStatus: () => {},
 				setWorkingMessage: () => {},
+				setWidget: () => {},
+				onTerminalInput: () => () => {},
 				theme: mockTheme,
 			} as never,
 		});
@@ -1986,7 +1991,7 @@ export default function (pi: ExtensionAPI): void {
 			if (
 				event.type === "entry_appended" &&
 				event.entry.type === "custom" &&
-				event.entry.customType === REVIEW_ENTRY_TYPE
+				event.entry.customType === REVIEW_ENTRY
 			) {
 				appendedReviewEntries.push(event.entry);
 			}
@@ -2021,7 +2026,7 @@ export default function (pi: ExtensionAPI): void {
 				criticSeenPrompts.push(getUserMessages(ctx));
 				return fauxAssistantMessage([
 					fauxText("Accompanying Critic text that MUST NOT reach Actor or duplicate review."),
-					fauxToolCall(SUBMIT_FOLLOWUP_TOOL_NAME, {
+					fauxToolCall(FOLLOWUP_TOOL, {
 						prompt: verbatimPrompt1,
 						review: verbatimReview1,
 					}),
@@ -2032,7 +2037,7 @@ export default function (pi: ExtensionAPI): void {
 				criticSeenPrompts.push(getUserMessages(ctx));
 				return fauxAssistantMessage([
 					fauxText("More accompanying Critic chatter to ignore."),
-					fauxToolCall(SUBMIT_FOLLOWUP_TOOL_NAME, {
+					fauxToolCall(FOLLOWUP_TOOL, {
 						prompt: verbatimPrompt2,
 						review: "   \n\t  ",
 					}),
@@ -2041,7 +2046,7 @@ export default function (pi: ExtensionAPI): void {
 			// Iteration 3: conclude with finish_task
 			() =>
 				fauxAssistantMessage([
-					fauxToolCall(FINISH_TASK_TOOL_NAME, {
+					fauxToolCall(FINISH_TOOL, {
 						summary: "Проверка завершена.",
 					}),
 				]),
@@ -2050,7 +2055,7 @@ export default function (pi: ExtensionAPI): void {
 		await reviewHarness.session.prompt("Set v = 2 and ready = true in app.mjs");
 
 		// Initial Critic prompt requested submit_followup + review in Russian and prompt in English
-		expect(criticSeenPrompts[0]?.[0]).toContain(SUBMIT_FOLLOWUP_TOOL_NAME);
+		expect(criticSeenPrompts[0]?.[0]).toContain(FOLLOWUP_TOOL);
 		expect(criticSeenPrompts[0]?.[0]).toContain("review");
 		expect(criticSeenPrompts[0]?.[0]).toContain(
 			"Используй русский язык как рабочий и для review, но prompt для другого агента пиши на языке: English.",
@@ -2078,8 +2083,7 @@ export default function (pi: ExtensionAPI): void {
 		]);
 		expect(tuiNotifications).toEqual([]);
 
-		const reviewRenderer =
-			reviewHarness.session.extensionRunner.getEntryRenderer(REVIEW_ENTRY_TYPE);
+		const reviewRenderer = reviewHarness.session.extensionRunner.getEntryRenderer(REVIEW_ENTRY);
 		expect(reviewRenderer).toBeDefined();
 		const renderedReview = reviewRenderer?.(
 			appendedReviewEntries[0] as never,
@@ -2095,7 +2099,7 @@ export default function (pi: ExtensionAPI): void {
 		// and zero sidecar markdown/report files were written to cwd!
 		const stateEntry = reviewHarness.session.sessionManager
 			.getEntries()
-			.find((e) => e.type === "custom" && e.customType === STATE_ENTRY_TYPE);
+			.find((e) => e.type === "custom" && e.customType === STATE_ENTRY);
 		const criticSessionPath =
 			stateEntry?.type === "custom"
 				? (stateEntry.data as { criticSessionFile?: string }).criticSessionFile
@@ -2103,15 +2107,15 @@ export default function (pi: ExtensionAPI): void {
 		expect(criticSessionPath).toBeDefined();
 		expect(existsSync(criticSessionPath ?? "")).toBe(true);
 		const criticSessionRaw = readFileSync(criticSessionPath ?? "", "utf-8");
-		expect(criticSessionRaw).toContain(SUBMIT_FOLLOWUP_TOOL_NAME);
+		expect(criticSessionRaw).toContain(FOLLOWUP_TOOL);
 		expect(criticSessionRaw).toContain("Проверен `app.mjs`");
 
-		// 2. Critique framing (`followupFormat: "critique"`) + initial task formulation (`criticFormulatesTask: true`)
+		// 2. Critique framing (`followupAs: "critique"`) + initial task formulation (`criticFirst: true`)
 		const formulateCritiqueHarness = await createHarness({
 			cwd,
 			config: {
-				criticFormulatesTask: true,
-				followupFormat: "critique",
+				criticFirst: true,
+				followupAs: "critique",
 				actorLanguage: "en",
 				criticLanguage: "ru",
 			},
@@ -2122,6 +2126,8 @@ export default function (pi: ExtensionAPI): void {
 				notify: () => {},
 				setStatus: () => {},
 				setWorkingMessage: () => {},
+				setWidget: () => {},
+				onTerminalInput: () => () => {},
 				theme: mockTheme,
 			} as never,
 		});
@@ -2143,7 +2149,7 @@ export default function (pi: ExtensionAPI): void {
 			() =>
 				fauxAssistantMessage([
 					fauxText("Formulation commentary that must not reach Actor."),
-					fauxToolCall(SUBMIT_FOLLOWUP_TOOL_NAME, {
+					fauxToolCall(FOLLOWUP_TOOL, {
 						prompt: "Export ` greet(name) ` from `app.mjs`.",
 						review: "Сформулирована начальная задача по экспорту `greet`.",
 					}),
@@ -2151,12 +2157,12 @@ export default function (pi: ExtensionAPI): void {
 			// Review step: uses submit_followup without review -> framed with `# Agent critique`
 			() =>
 				fauxAssistantMessage([
-					fauxToolCall(SUBMIT_FOLLOWUP_TOOL_NAME, {
+					fauxToolCall(FOLLOWUP_TOOL, {
 						prompt: "Trim empty `name` in `greet(name)`.",
 					}),
 				]),
 			// Finish step
-			() => fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Готово." })]),
+			() => fauxAssistantMessage([fauxToolCall(FINISH_TOOL, { summary: "Готово." })]),
 		]);
 
 		await formulateCritiqueHarness.session.prompt("добавь функцию приветствия");
@@ -2175,7 +2181,7 @@ export default function (pi: ExtensionAPI): void {
 
 		// Review entry recorded ONLY for step 1 (step 2 omitted `review`)
 		expect(getReviewEntries(formulateCritiqueHarness.session)).toEqual([
-			{ review: "Сформулирована начальная задача по экспорту `greet`." },
+			{ review: "Сформулирована начальная задача по экспорту `greet`.", iteration: 0 },
 		]);
 	});
 
@@ -2199,7 +2205,7 @@ export default function (pi: ExtensionAPI): void {
 				() =>
 					fauxAssistantMessage([
 						fauxText("Accompanying text that must NOT become fallback when tool fails!"),
-						fauxToolCall(SUBMIT_FOLLOWUP_TOOL_NAME, {
+						fauxToolCall(FOLLOWUP_TOOL, {
 							prompt: "   \n\t  ",
 							review: "Note on invalid handoff that must not be displayed.",
 						}),
@@ -2212,7 +2218,7 @@ export default function (pi: ExtensionAPI): void {
 			expect(getCompletionMessages(blankHarness.session)).toEqual([]);
 			const blankStates = blankHarness.session.sessionManager
 				.getEntries()
-				.filter((e) => e.type === "custom" && e.customType === STATE_ENTRY_TYPE);
+				.filter((e) => e.type === "custom" && e.customType === STATE_ENTRY);
 			const blankData = (
 				blankStates[blankStates.length - 1] as {
 					data?: { lastOutcome?: string; lastError?: string };
@@ -2222,7 +2228,7 @@ export default function (pi: ExtensionAPI): void {
 			expect(blankData?.lastError).toContain("blank prompt");
 
 			// 2. Schema-invalid submit_followup({}) followed by plain text -> must NOT fall back to plain text!
-			const schemaHarness = await createHarness({ config: { criticFormulatesTask: true } });
+			const schemaHarness = await createHarness({ config: { criticFirst: true } });
 			let schemaActorCalls = 0;
 			schemaHarness.actorFaux.setResponses([
 				() => {
@@ -2231,7 +2237,7 @@ export default function (pi: ExtensionAPI): void {
 				},
 			]);
 			schemaHarness.criticFaux.setResponses([
-				() => fauxAssistantMessage([fauxToolCall(SUBMIT_FOLLOWUP_TOOL_NAME, {})]),
+				() => fauxAssistantMessage([fauxToolCall(FOLLOWUP_TOOL, {})]),
 				() => fauxAssistantMessage("Plain text after failed submit_followup must NOT reach Actor."),
 			]);
 
@@ -2241,7 +2247,7 @@ export default function (pi: ExtensionAPI): void {
 			expect(getCompletionMessages(schemaHarness.session)).toEqual([]);
 			const schemaStates = schemaHarness.session.sessionManager
 				.getEntries()
-				.filter((e) => e.type === "custom" && e.customType === STATE_ENTRY_TYPE);
+				.filter((e) => e.type === "custom" && e.customType === STATE_ENTRY);
 			const schemaData = (
 				schemaStates[schemaStates.length - 1] as { data?: { lastOutcome?: string } }
 			).data;
@@ -2263,8 +2269,8 @@ export default function (pi: ExtensionAPI): void {
 			conflictHarness.criticFaux.setResponses([
 				() =>
 					fauxAssistantMessage([
-						fauxToolCall(SUBMIT_FOLLOWUP_TOOL_NAME, { prompt: "Do more work." }),
-						fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Already done." }),
+						fauxToolCall(FOLLOWUP_TOOL, { prompt: "Do more work." }),
+						fauxToolCall(FINISH_TOOL, { summary: "Already done." }),
 					]),
 			]);
 
@@ -2274,7 +2280,7 @@ export default function (pi: ExtensionAPI): void {
 			expect(getCompletionMessages(conflictHarness.session)).toEqual([]);
 			const conflictStates = conflictHarness.session.sessionManager
 				.getEntries()
-				.filter((e) => e.type === "custom" && e.customType === STATE_ENTRY_TYPE);
+				.filter((e) => e.type === "custom" && e.customType === STATE_ENTRY);
 			const conflictData = (
 				conflictStates[conflictStates.length - 1] as {
 					data?: { lastOutcome?: string; lastError?: string };
@@ -2300,7 +2306,7 @@ export default function (pi: ExtensionAPI): void {
 			]);
 			fallbackHarness.criticFaux.setResponses([
 				() => fauxAssistantMessage(markdownLookingPlainText),
-				() => fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, {})]),
+				() => fauxAssistantMessage([fauxToolCall(FINISH_TOOL, {})]),
 			]);
 
 			await fallbackHarness.session.prompt("Implement abs()");
@@ -2336,7 +2342,7 @@ export default function (pi: ExtensionAPI): void {
 				() =>
 					fauxAssistantMessage(
 						[
-							fauxToolCall(SUBMIT_FOLLOWUP_TOOL_NAME, {
+							fauxToolCall(FOLLOWUP_TOOL, {
 								prompt: "Should not schedule on error",
 								review: "Should not display on error",
 							}),
@@ -2352,7 +2358,7 @@ export default function (pi: ExtensionAPI): void {
 			expect(getCompletionMessages(harness.session)).toEqual([]);
 			const states = harness.session.sessionManager
 				.getEntries()
-				.filter((e) => e.type === "custom" && e.customType === STATE_ENTRY_TYPE);
+				.filter((e) => e.type === "custom" && e.customType === STATE_ENTRY);
 			const lastState = (
 				states[states.length - 1] as { data?: { lastOutcome?: string; lastError?: string } }
 			).data;
@@ -2363,7 +2369,7 @@ export default function (pi: ExtensionAPI): void {
 		}
 	});
 
-	it("delivers submit_followup review notes on stderr and routes only prompt to Actor in real pi -p print mode across review and --formulate-task", () => {
+	it("delivers submit_followup review notes on stderr and routes only prompt to Actor in real pi -p print mode across review and --critic-first", () => {
 		const extensionPath = resolve(import.meta.dirname, "../src/index.ts");
 		const piCliJs = resolve(
 			import.meta.dirname,
@@ -2498,16 +2504,16 @@ export default function (pi: ExtensionAPI): void {
 		expect(reviewActorFlat).not.toContain("Checked step 1: empty input throws.");
 		expect(reviewActorFlat).not.toContain("Internal Critic commentary");
 
-		// 2. Initial task formulation + follow-up without review note in `pi -p` (`--formulate-task --followup-format critique`)
+		// 2. Initial task formulation + follow-up without review note in `pi -p` (`--critic-first --followup-as critique`)
 		const formulateRun = spawnSync(
 			process.execPath,
 			[
 				...baseArgs,
 				"--critic-model",
 				"faux-print-formulate-critic/critic-v1",
-				"--followup-format",
+				"--followup-as",
 				"critique",
-				"--formulate-task",
+				"--critic-first",
 				"--",
 				"build parser",
 			],
@@ -2546,21 +2552,21 @@ export default function (pi: ExtensionAPI): void {
 				capturedSystemPrompt = getCurrentSystemPrompt(context.messages);
 				capturedTools = getCurrentTools(context.messages);
 				return fauxAssistantMessage([
-					fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Verified clamp.mjs." }),
+					fauxToolCall(FINISH_TOOL, { summary: "Verified clamp.mjs." }),
 				]);
 			},
 		]);
 
 		await harness.session.prompt("Create clamp.mjs");
 
-		const submitTool = capturedTools.find((t) => t.name === SUBMIT_FOLLOWUP_TOOL_NAME);
-		const finishTool = capturedTools.find((t) => t.name === FINISH_TASK_TOOL_NAME);
+		const submitTool = capturedTools.find((t) => t.name === FOLLOWUP_TOOL);
+		const finishTool = capturedTools.find((t) => t.name === FINISH_TOOL);
 		expect(submitTool).toBeDefined();
 		expect(finishTool).toBeDefined();
 
 		// 1. Tool descriptions explicitly separate remaining-work handoff (`submit_followup`) from verified completion (`finish_task`)
 		expect(submitTool?.description).toMatch(/work remains|changes/i);
-		expect(submitTool?.description).toContain(FINISH_TASK_TOOL_NAME);
+		expect(submitTool?.description).toContain(FINISH_TOOL);
 		expect(finishTool?.description).toMatch(/verified|no further changes/i);
 
 		// 2. `submit_followup.parameters.properties.review.description` must NOT advertise `verification evidence`
@@ -2588,7 +2594,7 @@ export default function (pi: ExtensionAPI): void {
 	});
 
 	it("disabling during Critic initialization cancels the turn and never schedules Actor (formulate path)", async () => {
-		const harness = await createHarness({ config: { criticFormulatesTask: true } });
+		const harness = await createHarness({ config: { criticFirst: true } });
 		const gate = createInitGate();
 
 		let actorCalls = 0;
@@ -2600,9 +2606,7 @@ export default function (pi: ExtensionAPI): void {
 		]);
 		// Initialization is gated, so the scripted answer must never be requested.
 		harness.criticFaux.setResponses([
-			fauxAssistantMessage([
-				fauxToolCall(SUBMIT_FOLLOWUP_TOOL_NAME, { prompt: "Stale follow-up" }),
-			]),
+			fauxAssistantMessage([fauxToolCall(FOLLOWUP_TOOL, { prompt: "Stale follow-up" })]),
 		]);
 
 		// Start the operation; it parks inside #ensureSession.
@@ -2620,7 +2624,7 @@ export default function (pi: ExtensionAPI): void {
 	});
 
 	it("does not revive a cancelled operation when re-enabled before it settles", async () => {
-		const harness = await createHarness({ config: { criticFormulatesTask: true } });
+		const harness = await createHarness({ config: { criticFirst: true } });
 		const gate = createInitGate();
 
 		let actorCalls = 0;
@@ -2667,14 +2671,11 @@ export default function (pi: ExtensionAPI): void {
 		// Review turn 1 parks inside initialization. The late clarification must
 		// still be part of a later Critic turn before finish_task is honoured.
 		harness.criticFaux.setResponses([
-			() =>
-				fauxAssistantMessage([
-					fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Premature finish." }),
-				]),
+			() => fauxAssistantMessage([fauxToolCall(FINISH_TOOL, { summary: "Premature finish." })]),
 			(context) => {
 				criticPromptsSeen.push(getUserMessages(context));
 				return fauxAssistantMessage([
-					fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Finished after clarification." }),
+					fauxToolCall(FINISH_TOOL, { summary: "Finished after clarification." }),
 				]);
 			},
 		]);
@@ -2718,7 +2719,7 @@ export default function (pi: ExtensionAPI): void {
 	}
 
 	it("drains a clarification accepted during Critic initialization before honoring finish_task in the initial formulation path", async () => {
-		const harness = await createHarness({ config: { criticFormulatesTask: true } });
+		const harness = await createHarness({ config: { criticFirst: true } });
 		const gate = createInitGate();
 
 		let actorCalls = 0;
@@ -2738,14 +2739,12 @@ export default function (pi: ExtensionAPI): void {
 		harness.criticFaux.setResponses([
 			(context) => {
 				criticTurns.capture(context);
-				return fauxAssistantMessage([
-					fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Premature finish." }),
-				]);
+				return fauxAssistantMessage([fauxToolCall(FINISH_TOOL, { summary: "Premature finish." })]);
 			},
 			(context) => {
 				criticTurns.capture(context);
 				return fauxAssistantMessage([
-					fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Finished after clarification." }),
+					fauxToolCall(FINISH_TOOL, { summary: "Finished after clarification." }),
 				]);
 			},
 		]);
@@ -2775,7 +2774,7 @@ export default function (pi: ExtensionAPI): void {
 	});
 
 	it("delivers pending clarifications to Critic before honoring submit_followup in the initial formulation path", async () => {
-		const harness = await createHarness({ config: { criticFormulatesTask: true } });
+		const harness = await createHarness({ config: { criticFirst: true } });
 		const gate = createInitGate();
 
 		const order: string[] = [];
@@ -2804,14 +2803,14 @@ export default function (pi: ExtensionAPI): void {
 				order.push("critic");
 				criticTurns.capture(context);
 				return fauxAssistantMessage([
-					fauxToolCall(SUBMIT_FOLLOWUP_TOOL_NAME, { prompt: "Draft task from query." }),
+					fauxToolCall(FOLLOWUP_TOOL, { prompt: "Draft task from query." }),
 				]);
 			},
 			(context) => {
 				order.push("critic");
 				criticTurns.capture(context);
 				return fauxAssistantMessage([
-					fauxToolCall(SUBMIT_FOLLOWUP_TOOL_NAME, {
+					fauxToolCall(FOLLOWUP_TOOL, {
 						prompt: "Revised task after clarification.",
 					}),
 				]);
@@ -2819,7 +2818,7 @@ export default function (pi: ExtensionAPI): void {
 			(context) => {
 				order.push("critic");
 				criticTurns.capture(context);
-				return fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Done." })]);
+				return fauxAssistantMessage([fauxToolCall(FINISH_TOOL, { summary: "Done." })]);
 			},
 		]);
 
@@ -2848,6 +2847,26 @@ export default function (pi: ExtensionAPI): void {
 		expect(getCompletionMessages(harness.session)).toEqual(["Done."]);
 	});
 
+	it("keeps a /critic note that arrives while the Critic session is still loading", async () => {
+		const harness = await createHarness();
+		const gate = createInitGate();
+		const criticTurns = createCriticNewMessageCapture();
+		harness.actorFaux.setResponses([() => fauxAssistantMessage("Implemented clamp.")]);
+		const finish = (context: TranscriptContext) => {
+			criticTurns.capture(context);
+			return fauxAssistantMessage([fauxToolCall(FINISH_TOOL, { summary: "Done." })]);
+		};
+		harness.criticFaux.setResponses([finish, finish]);
+
+		const pending = harness.session.prompt("Create clamp().");
+		await gate.waitUntilEntered();
+		await harness.session.prompt("/critic Check the types too.");
+		gate.release();
+		await pending;
+
+		expect(criticTurns.newMessages[1]).toEqual(["# User clarification\nCheck the types too."]);
+	});
+
 	it("second deferred Critic pass delivers only the new clarification, never the original task or initial setup", async () => {
 		const harness = await createHarness();
 		const gate = createInitGate();
@@ -2864,14 +2883,12 @@ export default function (pi: ExtensionAPI): void {
 		harness.criticFaux.setResponses([
 			(context) => {
 				criticTurns.capture(context);
-				return fauxAssistantMessage([
-					fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Premature finish." }),
-				]);
+				return fauxAssistantMessage([fauxToolCall(FINISH_TOOL, { summary: "Premature finish." })]);
 			},
 			(context) => {
 				criticTurns.capture(context);
 				return fauxAssistantMessage([
-					fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Finished with clarification." }),
+					fauxToolCall(FINISH_TOOL, { summary: "Finished with clarification." }),
 				]);
 			},
 		]);
@@ -2905,7 +2922,7 @@ export default function (pi: ExtensionAPI): void {
 		harness.criticFaux.setResponses([
 			() => {
 				criticCalls += 1;
-				return fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Done." })]);
+				return fauxAssistantMessage([fauxToolCall(FINISH_TOOL, { summary: "Done." })]);
 			},
 		]);
 
@@ -2918,7 +2935,7 @@ export default function (pi: ExtensionAPI): void {
 	});
 
 	it("routes a non-blank checkpoint answer exclusively to Critic, verbatim, alongside queued clarifications", async () => {
-		const harness = await createHarness({ config: { askBeforeCriticReview: true } });
+		const harness = await createHarness({ config: { askBeforeReview: true } });
 		const checkpoint = createCheckpointUi();
 		await harness.session.bindExtensions({ mode: "tui", uiContext: checkpoint.ui });
 		checkpoint.answerWith(async () => "  padded checkpoint answer  ");
@@ -2930,7 +2947,7 @@ export default function (pi: ExtensionAPI): void {
 			const all = getUserMessages(context);
 			criticNewMessages.push(all.slice(criticUserMessagesSeen));
 			criticUserMessagesSeen = all.length;
-			return fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Done." })]);
+			return fauxAssistantMessage([fauxToolCall(FINISH_TOOL, { summary: "Done." })]);
 		};
 
 		harness.actorFaux.setResponses([
@@ -2965,7 +2982,7 @@ export default function (pi: ExtensionAPI): void {
 	});
 
 	it("continues the review without adding a clarification when the checkpoint answer is blank", async () => {
-		const harness = await createHarness({ config: { askBeforeCriticReview: true } });
+		const harness = await createHarness({ config: { askBeforeReview: true } });
 		const checkpoint = createCheckpointUi();
 		await harness.session.bindExtensions({ mode: "tui", uiContext: checkpoint.ui });
 		checkpoint.answerWith(async () => " \t ");
@@ -2978,7 +2995,7 @@ export default function (pi: ExtensionAPI): void {
 				const all = getUserMessages(context);
 				criticNewMessages.push(all.slice(criticUserMessagesSeen));
 				criticUserMessagesSeen = all.length;
-				return fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Done." })]);
+				return fauxAssistantMessage([fauxToolCall(FINISH_TOOL, { summary: "Done." })]);
 			},
 		]);
 
@@ -2993,7 +3010,7 @@ export default function (pi: ExtensionAPI): void {
 	});
 
 	it("continues the review when the checkpoint dialog is cancelled", async () => {
-		const harness = await createHarness({ config: { askBeforeCriticReview: true } });
+		const harness = await createHarness({ config: { askBeforeReview: true } });
 		const checkpoint = createCheckpointUi();
 		await harness.session.bindExtensions({ mode: "tui", uiContext: checkpoint.ui });
 		// Cancelled dialog: pi resolves input() with undefined.
@@ -3004,7 +3021,7 @@ export default function (pi: ExtensionAPI): void {
 		harness.criticFaux.setResponses([
 			() => {
 				criticCalls += 1;
-				return fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Done." })]);
+				return fauxAssistantMessage([fauxToolCall(FINISH_TOOL, { summary: "Done." })]);
 			},
 		]);
 
@@ -3018,7 +3035,7 @@ export default function (pi: ExtensionAPI): void {
 	});
 
 	it("shows exactly one checkpoint per Actor review iteration with the same question, never on drain passes", async () => {
-		const harness = await createHarness({ config: { askBeforeCriticReview: true } });
+		const harness = await createHarness({ config: { askBeforeReview: true } });
 		const checkpoint = createCheckpointUi();
 		await harness.session.bindExtensions({ mode: "tui", uiContext: checkpoint.ui });
 		const answers = ["first addition", "second addition"];
@@ -3049,25 +3066,20 @@ export default function (pi: ExtensionAPI): void {
 		harness.criticFaux.setResponses([
 			// Settle 1, pass 1 (parks in Critic initialization at the gate):
 			// provisional finish_task while a clarification is still queued.
-			() =>
-				fauxAssistantMessage([
-					fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Premature finish." }),
-				]),
+			() => fauxAssistantMessage([fauxToolCall(FINISH_TOOL, { summary: "Premature finish." })]),
 			// Settle 1, pass 2 (internal drain — must NOT ask again):
 			(context) => {
 				const fresh = captureCritic(context);
 				expect(fresh.join("\n")).toContain("queued during review");
 				return fauxAssistantMessage([
-					fauxToolCall(SUBMIT_FOLLOWUP_TOOL_NAME, { prompt: "Continue with step two." }),
+					fauxToolCall(FOLLOWUP_TOOL, { prompt: "Continue with step two." }),
 				]);
 			},
 			// Settle 2, pass 1:
 			(context) => {
 				const fresh = captureCritic(context);
 				expect(fresh.join("\n")).toContain("second addition");
-				return fauxAssistantMessage([
-					fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "All done." }),
-				]);
+				return fauxAssistantMessage([fauxToolCall(FINISH_TOOL, { summary: "All done." })]);
 			},
 		]);
 
@@ -3096,7 +3108,7 @@ export default function (pi: ExtensionAPI): void {
 
 	it("localizes the checkpoint question with the Critic locale", async () => {
 		const harness = await createHarness({
-			config: { askBeforeCriticReview: true, criticLanguage: "ru" },
+			config: { askBeforeReview: true, criticLanguage: "ru" },
 		});
 		const checkpoint = createCheckpointUi();
 		await harness.session.bindExtensions({ mode: "tui", uiContext: checkpoint.ui });
@@ -3104,7 +3116,7 @@ export default function (pi: ExtensionAPI): void {
 
 		harness.actorFaux.setResponses([() => fauxAssistantMessage("Implemented feature.")]);
 		harness.criticFaux.setResponses([
-			fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Done." })]),
+			fauxAssistantMessage([fauxToolCall(FINISH_TOOL, { summary: "Done." })]),
 		]);
 
 		await harness.session.prompt("Create feature.");
@@ -3117,7 +3129,7 @@ export default function (pi: ExtensionAPI): void {
 
 	it("skips the checkpoint in modes without interactive text input", async () => {
 		for (const mode of ["print", "rpc"] as const) {
-			const harness = await createHarness({ config: { askBeforeCriticReview: true } });
+			const harness = await createHarness({ config: { askBeforeReview: true } });
 			const checkpoint = createCheckpointUi();
 			await harness.session.bindExtensions({ mode, uiContext: checkpoint.ui });
 
@@ -3126,7 +3138,7 @@ export default function (pi: ExtensionAPI): void {
 			harness.criticFaux.setResponses([
 				() => {
 					criticCalls += 1;
-					return fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Done." })]);
+					return fauxAssistantMessage([fauxToolCall(FINISH_TOOL, { summary: "Done." })]);
 				},
 			]);
 
@@ -3140,7 +3152,7 @@ export default function (pi: ExtensionAPI): void {
 	});
 
 	it("cancels the review when the task is disabled while the checkpoint dialog is open", async () => {
-		const harness = await createHarness({ config: { askBeforeCriticReview: true } });
+		const harness = await createHarness({ config: { askBeforeReview: true } });
 		const checkpoint = createCheckpointUi();
 		await harness.session.bindExtensions({ mode: "tui", uiContext: checkpoint.ui });
 
@@ -3168,7 +3180,7 @@ export default function (pi: ExtensionAPI): void {
 		harness.criticFaux.setResponses([
 			() => {
 				criticCalls += 1;
-				return fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Done." })]);
+				return fauxAssistantMessage([fauxToolCall(FINISH_TOOL, { summary: "Done." })]);
 			},
 		]);
 
@@ -3189,7 +3201,7 @@ export default function (pi: ExtensionAPI): void {
 	});
 
 	it("releases the pending checkpoint dialog on task disable without any submitted answer", async () => {
-		const harness = await createHarness({ config: { askBeforeCriticReview: true } });
+		const harness = await createHarness({ config: { askBeforeReview: true } });
 		const checkpoint = createCheckpointUi();
 		await harness.session.bindExtensions({ mode: "tui", uiContext: checkpoint.ui });
 
@@ -3228,7 +3240,7 @@ export default function (pi: ExtensionAPI): void {
 		harness.criticFaux.setResponses([
 			() => {
 				criticCalls += 1;
-				return fauxAssistantMessage([fauxToolCall(FINISH_TASK_TOOL_NAME, { summary: "Done." })]);
+				return fauxAssistantMessage([fauxToolCall(FINISH_TOOL, { summary: "Done." })]);
 			},
 		]);
 

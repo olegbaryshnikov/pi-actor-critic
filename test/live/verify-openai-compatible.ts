@@ -1815,7 +1815,7 @@ async function main(): Promise<void> {
 				agentDir,
 				extraArgs: [
 					"--no-session",
-					"--formulate-task",
+					"--critic-first",
 					"--actor-language",
 					"en",
 					"--critic-language",
@@ -1946,7 +1946,7 @@ async function main(): Promise<void> {
 				endpoint: LIVE_CHAT_COMPLETIONS_URL,
 				mode: "print",
 				fixtureDescription:
-					"slug.mjs with Russian user query, Critic task formulation (--formulate-task), Russian review notes on stderr, English Actor prompt",
+					"slug.mjs with Russian user query, Critic task formulation (--critic-first), Russian review notes on stderr, English Actor prompt",
 				taskPrompt,
 				durationMs: Date.now() - startMs,
 				requestCount: requests.length,
@@ -2263,7 +2263,7 @@ async function main(): Promise<void> {
 		}
 
 		// =========================================================================
-		// SCENARIO 6: Bounded maxCriticRounds limit confirming no extra Actor turn & no false completion
+		// SCENARIO 6: Bounded maxRounds limit confirming no extra Actor turn & no false completion
 		// =========================================================================
 		if (shouldRun("06-max-critic-rounds-cap")) {
 			console.log("[live] Running 06-max-critic-rounds-cap...");
@@ -2287,7 +2287,7 @@ async function main(): Promise<void> {
 
 			// With --max-critic-rounds 1:
 			// - Critic Turn 1 sees stepTwo() missing -> submit_followup #1 allowed (iterationCount becomes 1) -> Actor Turn 2 adds stepTwo()
-			// - Critic Turn 2 sees stepThree() missing -> submit_followup #2 hits maxCriticRounds (1) -> loop stops immediately without scheduling Actor Turn 3 or reporting completion!
+			// - Critic Turn 2 sees stepThree() missing -> submit_followup #2 hits maxRounds (1) -> loop stops immediately without scheduling Actor Turn 3 or reporting completion!
 			proxy.beginScenario({
 				maxRequests: SCENARIO_MAX_ATTEMPTS,
 				onBeforeCriticTurn: (criticTurn) => {
@@ -2358,7 +2358,7 @@ async function main(): Promise<void> {
 			);
 
 			const reportedMaxIterationsWarning = run.stderr.includes(
-				"[actor-critic] Actor-Critic reached maxCriticRounds (1).",
+				"[actor-critic] Actor-Critic reached maxRounds (1).",
 			);
 			const noFalseCompletionReported = !/^\[Critic\]\s+/m.test(run.stderr);
 			recordCheck(
@@ -2392,7 +2392,7 @@ async function main(): Promise<void> {
 			results.push({
 				id: "06-max-critic-rounds-cap",
 				title:
-					"Bounded maxCriticRounds=1 stops loop without scheduling extra Actor turn or falsely reporting completion",
+					"Bounded maxRounds=1 stops loop without scheduling extra Actor turn or falsely reporting completion",
 				model: LIVE_MODEL_ID,
 				endpoint: LIVE_CHAT_COMPLETIONS_URL,
 				mode: "print",
