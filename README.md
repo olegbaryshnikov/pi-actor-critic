@@ -6,9 +6,9 @@ An extension for [pi](https://pi.dev). You describe a task and the **Actor**, yo
 session, works on it. Then the **Critic**, a second session in the same folder, reads the files,
 runs the checks and sends the Actor back to work until the task is really done.
 
-![A Russian-speaking Critic guides an English-speaking Actor through a parser, a CLI and its docs](docs/demos/actor-critic-live.gif)
+![A Russian-speaking Critic guides an English-speaking Actor through a duration parser, CLI and docs in three stages, with messages and checks visible](docs/demos/actor-critic-live.gif)
 
-_Real model calls (`glm-4.5-flash`), waiting times shortened. The captions are not part of the extension._
+_Real run · Actor EN / Critic RU · `show: "both"`. Chronological replay, not native UI; waits shortened and tool output excerpted._
 
 ## How it works
 
