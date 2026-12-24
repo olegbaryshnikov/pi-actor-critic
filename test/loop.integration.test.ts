@@ -570,6 +570,29 @@ describe("pi-actor-critic end-to-end integration", () => {
 		expect(readFileSync(join(cwd, "index.js"), "utf-8")).toContain("demo-pkg");
 	});
 
+	it("resets prior session overrides when the newly loaded session has invalid saved overrides", async () => {
+		const harness = await createHarness({ config: { criticLanguage: "ru" } });
+		const notices: string[] = [];
+		const stderrSpy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+			notices.push(args.map(String).join(" "));
+		});
+		try {
+			await harness.session.prompt("/actor-critic criticLanguage de-DE");
+			harness.session.sessionManager.appendCustomEntry(STATE_ENTRY, {
+				firstDialogCompleted: false,
+				criticDialogStarted: false,
+				runtimeOverrides: { notASetting: true },
+			});
+			await harness.session.reload();
+			await harness.session.prompt("/actor-critic status");
+			const status = notices.find((line) => line.includes("criticLanguage:")) ?? "";
+			expect(status).toContain("criticLanguage: ru");
+			expect(status).not.toContain("criticLanguage: de-DE");
+		} finally {
+			stderrSpy.mockRestore();
+		}
+	});
+
 	it("persists and resumes both Actor and Critic continuous sessions across session reopen", async () => {
 		const harness1 = await createHarness({ persistentSession: true });
 
