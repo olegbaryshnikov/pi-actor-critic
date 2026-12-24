@@ -27,7 +27,7 @@ flowchart LR
 
 ## Install
 
-You need Node.js 22.19 or newer.
+You need Node.js 22.19 and pi 1.0.1 or newer (tested with 1.9.0).
 
 ```bash
 git clone https://github.com/olegbaryshnikov/pi-actor-critic.git ~/pi-actor-critic
