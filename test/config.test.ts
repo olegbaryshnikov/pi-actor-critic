@@ -29,10 +29,10 @@ describe("configuration parsing and resolution", () => {
 	it("validates valid partial config including language settings and rejects malformed fields explicitly", () => {
 		const parsed = parsePartialConfig({
 			enabled: false,
-			followupFraming: "critique",
-			midTaskInputTarget: "actor",
-			formulateTaskWithCritic: true,
-			maxIterations: 4,
+			followupFormat: "critique",
+			midTaskInputRecipient: "actor",
+			criticFormulatesTask: true,
+			maxCriticRounds: 4,
 			actorLanguage: "en_US",
 			criticLanguage: "zh-Hans",
 			criticModel: "anthropic/claude-sonnet-4-6",
@@ -44,10 +44,10 @@ describe("configuration parsing and resolution", () => {
 		});
 
 		expect(parsed.enabled).toBe(false);
-		expect(parsed.followupFraming).toBe("critique");
-		expect(parsed.midTaskInputTarget).toBe("actor");
-		expect(parsed.formulateTaskWithCritic).toBe(true);
-		expect(parsed.maxIterations).toBe(4);
+		expect(parsed.followupFormat).toBe("critique");
+		expect(parsed.midTaskInputRecipient).toBe("actor");
+		expect(parsed.criticFormulatesTask).toBe(true);
+		expect(parsed.maxCriticRounds).toBe(4);
 		expect(parsed.actorLanguage).toBe("en");
 		expect(parsed.criticLanguage).toBe("zh-CN");
 		expect(parsed.criticThinkingLevel).toBe("high");
@@ -57,12 +57,12 @@ describe("configuration parsing and resolution", () => {
 		expect(parsePartialConfig({ actorLanguage: null }).actorLanguage).toBeNull();
 
 		expect(() => parsePartialConfig("not-an-object")).toThrow(/JSON object/);
-		expect(() => parsePartialConfig({ followupFraming: "invalid" })).toThrow(/followupFraming/);
-		expect(() => parsePartialConfig({ midTaskInputTarget: "nobody" })).toThrow(
-			/midTaskInputTarget/,
+		expect(() => parsePartialConfig({ followupFormat: "invalid" })).toThrow(/followupFormat/);
+		expect(() => parsePartialConfig({ midTaskInputRecipient: "nobody" })).toThrow(
+			/midTaskInputRecipient/,
 		);
-		expect(() => parsePartialConfig({ maxIterations: -1 })).toThrow(/maxIterations/);
-		expect(() => parsePartialConfig({ maxIterations: 1.5 })).toThrow(/maxIterations/);
+		expect(() => parsePartialConfig({ maxCriticRounds: -1 })).toThrow(/maxCriticRounds/);
+		expect(() => parsePartialConfig({ maxCriticRounds: 1.5 })).toThrow(/maxCriticRounds/);
 		expect(() => parsePartialConfig({ actorLanguage: "it" })).toThrow(/actorLanguage/);
 		expect(() => parsePartialConfig({ criticLanguage: "" })).toThrow(/criticLanguage/);
 		expect(() => parsePartialConfig({ criticLanguage: 123 })).toThrow(/criticLanguage/);
@@ -83,8 +83,8 @@ describe("configuration parsing and resolution", () => {
 		writeFileSync(
 			join(agentDir, CONFIG_FILE_NAME),
 			JSON.stringify({
-				followupFraming: "critique",
-				maxIterations: 6,
+				followupFormat: "critique",
+				maxCriticRounds: 6,
 				actorLanguage: "fr-CA",
 				criticLanguage: "ru",
 				prompts: { taskHeader: "# Global Task Header" },
@@ -94,8 +94,8 @@ describe("configuration parsing and resolution", () => {
 		writeFileSync(
 			join(dotPiDir, CONFIG_FILE_NAME),
 			JSON.stringify({
-				maxIterations: 3,
-				formulateTaskWithCritic: true,
+				maxCriticRounds: 3,
+				criticFormulatesTask: true,
 				actorLanguage: "en-GB",
 				criticLanguage: "de-AT",
 				prompts: { outputHeader: "# Project Output Header" },
@@ -108,8 +108,8 @@ describe("configuration parsing and resolution", () => {
 			agentDir,
 			isProjectTrusted: false,
 		});
-		expect(untrusted.config.maxIterations).toBe(6);
-		expect(untrusted.config.formulateTaskWithCritic).toBe(false);
+		expect(untrusted.config.maxCriticRounds).toBe(6);
+		expect(untrusted.config.criticFormulatesTask).toBe(false);
 		expect(untrusted.config.actorLanguage).toBe("fr");
 		expect(untrusted.config.criticLanguage).toBe("ru");
 		expect(untrusted.config.prompts.taskHeader).toBe("# Global Task Header");
@@ -123,15 +123,15 @@ describe("configuration parsing and resolution", () => {
 			cwd: projectDir,
 			agentDir,
 			isProjectTrusted: true,
-			programmatic: { maxIterations: 8, criticLanguage: "ja" },
-			flags: { followupFraming: "user", actorLanguage: "es-MX" },
-			runtime: { maxIterations: 2, criticLanguage: "ru-RU" },
+			programmatic: { maxCriticRounds: 8, criticLanguage: "ja" },
+			flags: { followupFormat: "user", actorLanguage: "es-MX" },
+			runtime: { maxCriticRounds: 2, criticLanguage: "ru-RU" },
 		});
 
 		expect(trusted.warnings).toEqual([]);
-		expect(trusted.config.formulateTaskWithCritic).toBe(true);
-		expect(trusted.config.followupFraming).toBe("user");
-		expect(trusted.config.maxIterations).toBe(2);
+		expect(trusted.config.criticFormulatesTask).toBe(true);
+		expect(trusted.config.followupFormat).toBe("user");
+		expect(trusted.config.maxCriticRounds).toBe(2);
 		expect(trusted.config.actorLanguage).toBe("es");
 		expect(trusted.config.criticLanguage).toBe("ru");
 		expect(trusted.config.prompts.taskHeader).toBe("# Global Task Header");

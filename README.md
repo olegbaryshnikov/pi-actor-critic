@@ -38,11 +38,11 @@ Scripted model responses; real pi CLI and tools.
 
 > Each side keeps its own persistent session; both run in your project's
 > working directory. Dashed lines are optional or user-input paths.
-> `formulateTaskWithCritic` adds the optional initial route through the Critic.
-> `criticReviewCheckpoint` (off by default, skipped outside TUI) gates each
+> `criticFormulatesTask` adds the optional initial route through the Critic.
+> `askBeforeCriticReview` (off by default, skipped outside TUI) gates each
 > review on your input: a non-blank answer goes only to the Critic, a blank
 > answer or dismissed dialog continues the review, and `/actor-critic off`
-> releases a pending checkpoint and stops progression. `midTaskInputTarget:
+> releases a pending checkpoint and stops progression. `midTaskInputRecipient:
 > "actor"` routes mid-task clarifications to the Actor instead.
 
 - The Actor's output for each iteration is squashed verbatim and handed to the
@@ -53,8 +53,8 @@ Scripted model responses; real pi CLI and tools.
 - Messages you type while the loop runs go to the Critic by default, so you
   can steer without interrupting the Actor.
 - Optional behaviors: the Critic can formulate the initial task
-  (`formulateTaskWithCritic`), and an interactive checkpoint can ask for your
-  input before each review (`criticReviewCheckpoint`).
+  (`criticFormulatesTask`), and an interactive checkpoint can ask for your
+  input before each review (`askBeforeCriticReview`).
 - Task and language setup are delivered only in each session's first dialog —
   never re-injected on later turns.
 
@@ -97,11 +97,13 @@ Project-local configs are ignored in untrusted workspaces.
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `enabled` | `true` | Master switch for the loop. |
-| `followupFraming` | `"user"` | Follow-ups as transparent user messages (`"user"`) or labeled `# Agent critique` notes (`"critique"`). |
-| `midTaskInputTarget` | `"critic"` | Where mid-task user messages go: exclusively to the Critic, or straight to the Actor. |
-| `formulateTaskWithCritic` | `false` | Critic turns your query into the Actor's initial task. |
-| `criticReviewCheckpoint` | `false` | Opt-in: ask "Anything to add before the Critic reviews?" before each review — interactive TUI only, skipped elsewhere. |
-| `maxIterations` | `10` | Follow-up iterations per task (`0` = unlimited). |
+| `followupFormat` | `"user"` | Follow-ups as transparent user messages (`"user"`) or labeled `# Agent critique` notes (`"critique"`). |
+| `midTaskInputRecipient` | `"critic"` | Where mid-task user messages go: exclusively to the Critic, or straight to the Actor. |
+| `criticFormulatesTask` | `false` | Critic turns your query into the Actor's initial task. |
+| `askBeforeCriticReview` | `false` | Opt-in: ask "Anything to add before the Critic reviews?" before each review — interactive TUI only, skipped elsewhere. |
+| `maxCriticRounds` | `10` | Follow-up iterations per task (`0` = unlimited). |
+| `displayMode` | `"both"` | Show `"both"`, only the `"actor"`, or only the `"critic"` output. |
+| `languageRules` | `false` | Explicit per-recipient language rules for both agents. |
 | `actorLanguage` / `criticLanguage` | English (unset) | Independent language preferences (11 locales); unset means English plugin text with no extra instructions. |
 | `criticModel` | Actor's model | Model override for the Critic (`"provider/model"`). |
 | `criticThinkingLevel` | Actor's level | Thinking level for the Critic (`off` … `max`). |
@@ -112,11 +114,11 @@ Minimal `.pi/actor-critic.json`:
 
 ```json
 {
-	"followupFraming": "critique",
-	"maxIterations": 10,
+	"followupFormat": "critique",
+	"maxCriticRounds": 10,
 	"criticModel": "anthropic/claude-sonnet-4-6",
 	"criticThinkingLevel": "medium",
-	"criticReviewCheckpoint": true
+	"askBeforeCriticReview": true
 }
 ```
 

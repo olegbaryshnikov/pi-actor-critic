@@ -26,11 +26,13 @@ warning and fall back to the lower valid layers.
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `enabled` | `true` | Master switch for the whole loop. |
-| `followupFraming` | `"user"` | `"user"`: follow-ups arrive as transparent user messages; `"critique"`: they are labeled `# Agent critique` notes. |
-| `midTaskInputTarget` | `"critic"` | `"critic"`: mid-task user messages route exclusively to the Critic; `"actor"`: they pass straight to the Actor. |
-| `formulateTaskWithCritic` | `false` | The Critic turns the user's query into the concrete initial task for the Actor. |
-| `criticReviewCheckpoint` | `false` | Opt-in: pause before each Critic review and ask a predefined question through pi's native text-input dialog. Interactive (TUI) only — in print/RPC/JSON modes the checkpoint is skipped without touching stdin. See below. |
-| `maxIterations` | `10` | Cap on Critic follow-up iterations per task (`0` = unlimited). |
+| `followupFormat` | `"user"` | `"user"`: follow-ups arrive as transparent user messages; `"critique"`: they are labeled `# Agent critique` notes. |
+| `midTaskInputRecipient` | `"critic"` | `"critic"`: mid-task user messages route exclusively to the Critic; `"actor"`: they pass straight to the Actor. |
+| `criticFormulatesTask` | `false` | The Critic turns the user's query into the concrete initial task for the Actor. |
+| `askBeforeCriticReview` | `false` | Opt-in: pause before each Critic review and ask a predefined question through pi's native text-input dialog. Interactive (TUI) only — in print/RPC/JSON modes the checkpoint is skipped without touching stdin. See below. |
+| `maxCriticRounds` | `10` | Cap on Critic follow-up iterations per task (`0` = unlimited). |
+| `displayMode` | `"both"` | Which agent's output is shown: `"both"` (inline Critic boxes), `"actor"` (Critic output hidden from the UI), `"critic"` (Critic output pinned in a widget above the editor; the Actor's own replies stay in the chat). See [Display modes](#display-modes). |
+| `languageRules` | `false` | Adds explicit rules to both prompts: each agent writes to the user in its own language and to the other agent in that agent's language. Needs `actorLanguage` and/or `criticLanguage`. See [Languages](#languages-actorlanguage--criticlanguage). |
 | `actorLanguage` | _(unset)_ | Actor-facing language preference; unset means English plugin text with no extra language instructions. |
 | `criticLanguage` | _(unset)_ | Critic-facing language preference; same default as `actorLanguage`. |
 | `criticModel` | Actor's model | Model override for the Critic (`"provider/model"`). |
@@ -43,14 +45,22 @@ default):
 
 ```json
 {
-	"followupFraming": "critique",
-	"maxIterations": 10,
+	"followupFormat": "critique",
+	"maxCriticRounds": 10,
 	"criticModel": "anthropic/claude-sonnet-4-6",
 	"criticThinkingLevel": "medium"
 }
 ```
 
-## The pre-review checkpoint (`criticReviewCheckpoint`)
+## Display modes (`displayMode`)
+
+- `both` (default): Actor replies and Critic reviews are shown inline as they happen.
+- `actor`: Critic reviews, follow-ups and completion summaries are not shown. The Critic still runs and its output still reaches the Actor.
+- `critic`: in the TUI the latest Critic output is pinned in a widget above the editor, so it stays visible while the Actor streams.
+
+Limitations: pi always renders the Actor's own replies, so `critic` cannot hide them. With `followupFormat: "user"` the Critic's follow-up is delivered as a user message that pi shows natively; use `followupFormat: "critique"` for a fully hidden Critic in `actor` mode. Change the mode at runtime with `/actor-critic display <both|actor|critic>` or `--display-mode`.
+
+## The pre-review checkpoint (`askBeforeCriticReview`)
 
 When enabled, immediately before the Critic reviews each Actor iteration the
 plugin opens pi's native text-input dialog with the predefined question
@@ -72,6 +82,8 @@ a plain string with no placeholders).
   checkpoint is skipped there (stdin is never read, nothing can hang).
 
 ## Languages (`actorLanguage` / `criticLanguage`)
+
+- `languageRules: true` adds explicit rules to both agents' prompts, for example with `actorLanguage: "ru"` and `criticLanguage: "en"`: the Actor writes to the user in Russian and to the Critic in English; the Critic writes to the user in English and to the Actor in Russian. Toggle with `/actor-critic language-rules <on|off>` or `--language-rules`.
 
 - **Supported canonical locales**: `en` (English), `ru` (Russian), `zh-CN`
   (Simplified Chinese), `es` (Spanish), `pt` (Portuguese), `fr` (French),
@@ -129,10 +141,10 @@ file-based overrides.
 | `actorInitial` | `actorLanguage` | `{{task}}`, `{{languageInstruction}}` | Actor's first dialog only |
 | `criticInitialReview` | `criticLanguage` | `{{task}}`, `{{clarifications}}`, `{{output}}`, `{{handoffInstruction}}`, `{{clarityInstruction}}`, `{{completionInstruction}}`, `{{languageInstruction}}` | Critic's first review dialog only |
 | `criticReview` | `criticLanguage` | `{{clarifications}}`, `{{output}}` | Subsequent Critic review turns |
-| `formulateInitial` | `criticLanguage` | `{{task}}`, `{{query}}`, `{{handoffInstruction}}`, `{{clarityInstruction}}`, `{{completionInstruction}}`, `{{languageInstruction}}` | Critic's first task-formulation dialog (`formulateTaskWithCritic: true`) |
+| `formulateInitial` | `criticLanguage` | `{{task}}`, `{{query}}`, `{{handoffInstruction}}`, `{{clarityInstruction}}`, `{{completionInstruction}}`, `{{languageInstruction}}` | Critic's first task-formulation dialog (`criticFormulatesTask: true`) |
 | `formulateFollowup` | `criticLanguage` | `{{task}}`, `{{query}}` | Subsequent Critic task-formulation turns |
 | `clarification` | `criticLanguage` | `{{clarifications}}` | Mid-task clarifications and `/critic` steering |
-| `critique` | `actorLanguage` | `{{followup}}` | Critic follow-ups sent to Actor when `followupFraming` is `"critique"` |
+| `critique` | `actorLanguage` | `{{followup}}` | Critic follow-ups sent to Actor when `followupFormat` is `"critique"` |
 | `handoffInstruction` | `criticLanguage` | _(none)_ | Initial Critic `submit_followup` / `review` handoff guidance (`{{handoffInstruction}}`) |
 | `clarityInstruction` | `criticLanguage` | _(none)_ | Initial Critic clarity guidance (`{{clarityInstruction}}`) |
 | `completionInstruction` | `criticLanguage` | _(none)_ | Initial Critic `finish_task.summary` completion guidance (`{{completionInstruction}}`) |
@@ -143,7 +155,7 @@ file-based overrides.
 | `criticMixedLanguage` | `criticLanguage` | `{{language}}`, `{{criticLanguage}}` | Critic clause when `criticLanguage` and `actorLanguage` differ |
 | `emptyOutputPlaceholder` | `criticLanguage` | _(none)_ | Placeholder for empty Actor text output |
 | `taskFinishedNote` | `actorLanguage` | _(none)_ | Fallback completion note when `finish_task.summary` is omitted |
-| `reviewCheckpointQuestion` | `criticLanguage` | _(none)_ | Question shown by the optional pre-review checkpoint dialog (`criticReviewCheckpoint: true`, TUI only) |
+| `reviewCheckpointQuestion` | `criticLanguage` | _(none)_ | Question shown by the optional pre-review checkpoint dialog (`askBeforeCriticReview: true`, TUI only) |
 
 Section-heading/body overrides (`taskHeader`, `outputHeader`,
 `clarificationHeader`, `criticTask`, `userQueryHeader`, `formulateTask`,
@@ -156,7 +168,7 @@ without replacing full templates.
 
 ```json
 {
-	"followupFraming": "critique",
+	"followupFormat": "critique",
 	"prompts": {
 		"criticInitialReview": { "file": "./prompts/critic-initial.md" },
 		"criticReview": "{{clarifications}}\n\n## Agent output\n{{output}}",
@@ -187,10 +199,10 @@ above).
 ## CLI Flags
 
 - `--actor-critic` / `--no-actor-critic` — Enable or disable the loop
-- `--followup-framing <user|critique>` — Frame Critic follow-ups as transparent user messages or labeled critiques
-- `--mid-task-target <critic|actor>` — Route mid-task user inputs exclusively to Critic or directly to Actor
+- `--followup-format <user|critique>` — Frame Critic follow-ups as transparent user messages or labeled critiques
+- `--mid-task-recipient <critic|actor>` — Route mid-task user inputs exclusively to Critic or directly to Actor
 - `--formulate-task` — Have Critic formulate Actor's initial task from the user query
-- `--max-iterations <n>` — Cap Critic follow-up iterations per task (`0` = unlimited)
+- `--max-critic-rounds <n>` — Cap Critic follow-up iterations per task (`0` = unlimited)
 - `--actor-language <locale>` — Language preference for Actor and Actor-addressed headings (default: English, no extra instructions)
 - `--critic-language <locale>` — Language preference for Critic and Critic-addressed prompts (default: English, no extra instructions)
 - `--critic-model <provider/model>` — Override model used by Critic (defaults to Actor's model)
@@ -198,7 +210,7 @@ above).
 
 ## Slash Commands
 
-- `/actor-critic [status | on | off | framing <user|critique> | mid-task <critic|actor> | formulate <on|off> | actor-lang <locale|default> | critic-lang <locale|default> | model <provider/model|default> | max <n>]` (`status` includes `lastOutcome` and `lastError` diagnostics)
+- `/actor-critic [status | on | off | followup <user|critique> | display <both|actor|critic> | language-rules <on|off> | mid-task <critic|actor> | formulate <on|off> | actor-lang <locale|default> | critic-lang <locale|default> | model <provider/model|default> | max <n>]` (`status` includes `lastOutcome` and `lastError` diagnostics)
 - `/critic <message>` — Queue or steer a clarification exclusively to the Critic
 
 ## Limitations

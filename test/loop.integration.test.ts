@@ -410,9 +410,9 @@ describe("pi-actor-critic end-to-end integration", () => {
 		}
 	});
 
-	it("frames Critic follow-ups explicitly as agent critique when followupFraming is 'critique'", async () => {
+	it("frames Critic follow-ups explicitly as agent critique when followupFormat is 'critique'", async () => {
 		const harness = await createHarness({
-			config: { followupFraming: "critique" },
+			config: { followupFormat: "critique" },
 		});
 
 		const actorPromptsSeen: string[][] = [];
@@ -522,7 +522,7 @@ describe("pi-actor-critic end-to-end integration", () => {
 
 		const harness = await createHarness({
 			cwd,
-			config: { formulateTaskWithCritic: true },
+			config: { criticFormulatesTask: true },
 		});
 
 		const actorUserTurns: string[][] = [];
@@ -625,9 +625,9 @@ describe("pi-actor-critic end-to-end integration", () => {
 		expect(criticTurnsAfterResume[0]?.[1]).not.toContain("Do part 1");
 	});
 
-	it("respects maxIterations cap and supports runtime slash commands", async () => {
+	it("respects maxCriticRounds cap and supports runtime slash commands", async () => {
 		const harness = await createHarness({
-			config: { maxIterations: 1 },
+			config: { maxCriticRounds: 1 },
 			useSameModelForCritic: true,
 		});
 
@@ -646,11 +646,11 @@ describe("pi-actor-critic end-to-end integration", () => {
 				actorCalls += 1;
 				return fauxAssistantMessage("Attempt 2.");
 			},
-			// Critic Review 2 -> asks for another follow-up, but maxIterations=1 stops the loop!
+			// Critic Review 2 -> asks for another follow-up, but maxCriticRounds=1 stops the loop!
 			() => fauxAssistantMessage("One more tweak."),
 		]);
 
-		await harness.session.prompt("/actor-critic framing critique");
+		await harness.session.prompt("/actor-critic followup critique");
 		await harness.session.prompt("Solve task");
 
 		expect(actorCalls).toBe(2);
@@ -658,7 +658,7 @@ describe("pi-actor-critic end-to-end integration", () => {
 			(m) => m.role === "custom" && m.customType === CRITIQUE_MESSAGE_TYPE,
 		);
 		expect(critiques.length).toBe(1);
-		// Reaching maxIterations must NOT emit a completion entry
+		// Reaching maxCriticRounds must NOT emit a completion entry
 		expect(getCompletionMessages(harness.session)).toEqual([]);
 
 		// Disabling via /actor-critic off skips Critic completely on subsequent prompts
@@ -696,10 +696,10 @@ describe("pi-actor-critic end-to-end integration", () => {
 
 		expect(helpOutput).toContain("--actor-critic");
 		expect(helpOutput).toContain("--no-actor-critic");
-		expect(helpOutput).toContain("--followup-framing");
-		expect(helpOutput).toContain("--mid-task-target");
+		expect(helpOutput).toContain("--followup-format");
+		expect(helpOutput).toContain("--mid-task-recipient");
 		expect(helpOutput).toContain("--formulate-task");
-		expect(helpOutput).toContain("--max-iterations");
+		expect(helpOutput).toContain("--max-critic-rounds");
 		expect(helpOutput).toContain("--actor-language");
 		expect(helpOutput).toContain("--critic-language");
 		expect(helpOutput).toContain("--critic-model");
@@ -830,7 +830,7 @@ export default function (pi: ExtensionAPI): void {
 			config: {
 				actorLanguage: "en-US",
 				criticLanguage: "ru-RU",
-				followupFraming: "critique",
+				followupFormat: "critique",
 			},
 		});
 
@@ -953,12 +953,12 @@ export default function (pi: ExtensionAPI): void {
 		expect(actorUserTurns[2]?.[3]).toBe("# Crítica del agente\nValidate empty string input.");
 	});
 
-	it("supports mixed-language Critic task formulation (formulateTaskWithCritic: true) across initial and follow-up tasks", async () => {
+	it("supports mixed-language Critic task formulation (criticFormulatesTask: true) across initial and follow-up tasks", async () => {
 		const harness = await createHarness({
 			config: {
 				actorLanguage: "en",
 				criticLanguage: "ru",
-				formulateTaskWithCritic: true,
+				criticFormulatesTask: true,
 			},
 		});
 
@@ -1064,9 +1064,9 @@ export default function (pi: ExtensionAPI): void {
 		expect(stateData?.lastOutcome).toBe("inconclusive");
 		expect(stateData?.lastError).toMatch(/without calling submit_followup or finish_task/);
 
-		// Also verify formulateTaskWithCritic: true when Critic emits empty output without finish_task
+		// Also verify criticFormulatesTask: true when Critic emits empty output without finish_task
 		const formulateHarness = await createHarness({
-			config: { formulateTaskWithCritic: true },
+			config: { criticFormulatesTask: true },
 		});
 		let formulateActorCalls = 0;
 		formulateHarness.actorFaux.setResponses([
@@ -1104,7 +1104,7 @@ export default function (pi: ExtensionAPI): void {
 			config: {
 				actorLanguage: "en",
 				criticLanguage: "en",
-				followupFraming: "critique",
+				followupFormat: "critique",
 			},
 		});
 
@@ -1257,12 +1257,12 @@ export default function (pi: ExtensionAPI): void {
 		}
 	});
 
-	it("recovers cleanly from Critic exceptions in formulateTaskWithCritic mode without claiming completion or replaying failed queries", async () => {
+	it("recovers cleanly from Critic exceptions in criticFormulatesTask mode without claiming completion or replaying failed queries", async () => {
 		const stderrSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 		try {
 			const harness = await createHarness({
 				config: {
-					formulateTaskWithCritic: true,
+					criticFormulatesTask: true,
 					criticModel: "missing-provider/nonexistent-model",
 				},
 			});
@@ -1387,7 +1387,7 @@ export default function (pi: ExtensionAPI): void {
 			notifications.length = 0;
 			await session2.session.prompt("/actor-critic status");
 			const updatedStatus = notifications.find((n) => n.message.includes("lastOutcome:"));
-			expect(updatedStatus?.message).toContain("maxIterations: 4");
+			expect(updatedStatus?.message).toContain("maxCriticRounds: 4");
 			expect(updatedStatus?.message).toContain("lastOutcome: error");
 			expect(updatedStatus?.message).toContain(
 				'lastError: Critic model "missing-provider/nonexistent-model" could not be resolved',
@@ -1472,7 +1472,7 @@ export default function (pi: ExtensionAPI): void {
 		expect(reviewRun.stderr).not.toContain("[Critic]");
 		expect(reviewRun.stderr).not.toContain("Task finished");
 
-		// 2. formulateTaskWithCritic mode in `pi -p`: Critic fails before Actor -> stdout stays empty (never claims completion) and stderr visibly reports failure
+		// 2. criticFormulatesTask mode in `pi -p`: Critic fails before Actor -> stdout stays empty (never claims completion) and stderr visibly reports failure
 		const formulateRun = spawnSync(
 			process.execPath,
 			[...baseArgs, "--formulate-task", "--", "Run print-mode formulated task"],
@@ -1526,7 +1526,7 @@ export default function (pi: ExtensionAPI): void {
 		writeFileSync(
 			join(agentDir, CONFIG_FILE_NAME),
 			JSON.stringify({
-				followupFraming: "critique",
+				followupFormat: "critique",
 				actorLanguage: "en",
 				criticLanguage: "ru",
 				prompts: {
@@ -1729,11 +1729,11 @@ export default function (pi: ExtensionAPI): void {
 			"Aufgabe abgeschlossen.",
 		]);
 
-		// 2. Immediate completion during initial task formulation (`formulateTaskWithCritic: true`) in interactive TUI mode
+		// 2. Immediate completion during initial task formulation (`criticFormulatesTask: true`) in interactive TUI mode
 		const formulateHarness = await createHarness({
 			cwd,
 			config: {
-				formulateTaskWithCritic: true,
+				criticFormulatesTask: true,
 				criticLanguage: "ru",
 			},
 		});
@@ -1960,7 +1960,7 @@ export default function (pi: ExtensionAPI): void {
 			config: {
 				actorLanguage: "en",
 				criticLanguage: "ru",
-				followupFraming: "user",
+				followupFormat: "user",
 			},
 		});
 
@@ -2106,12 +2106,12 @@ export default function (pi: ExtensionAPI): void {
 		expect(criticSessionRaw).toContain(SUBMIT_FOLLOWUP_TOOL_NAME);
 		expect(criticSessionRaw).toContain("Проверен `app.mjs`");
 
-		// 2. Critique framing (`followupFraming: "critique"`) + initial task formulation (`formulateTaskWithCritic: true`)
+		// 2. Critique framing (`followupFormat: "critique"`) + initial task formulation (`criticFormulatesTask: true`)
 		const formulateCritiqueHarness = await createHarness({
 			cwd,
 			config: {
-				formulateTaskWithCritic: true,
-				followupFraming: "critique",
+				criticFormulatesTask: true,
+				followupFormat: "critique",
 				actorLanguage: "en",
 				criticLanguage: "ru",
 			},
@@ -2222,7 +2222,7 @@ export default function (pi: ExtensionAPI): void {
 			expect(blankData?.lastError).toContain("blank prompt");
 
 			// 2. Schema-invalid submit_followup({}) followed by plain text -> must NOT fall back to plain text!
-			const schemaHarness = await createHarness({ config: { formulateTaskWithCritic: true } });
+			const schemaHarness = await createHarness({ config: { criticFormulatesTask: true } });
 			let schemaActorCalls = 0;
 			schemaHarness.actorFaux.setResponses([
 				() => {
@@ -2498,14 +2498,14 @@ export default function (pi: ExtensionAPI): void {
 		expect(reviewActorFlat).not.toContain("Checked step 1: empty input throws.");
 		expect(reviewActorFlat).not.toContain("Internal Critic commentary");
 
-		// 2. Initial task formulation + follow-up without review note in `pi -p` (`--formulate-task --followup-framing critique`)
+		// 2. Initial task formulation + follow-up without review note in `pi -p` (`--formulate-task --followup-format critique`)
 		const formulateRun = spawnSync(
 			process.execPath,
 			[
 				...baseArgs,
 				"--critic-model",
 				"faux-print-formulate-critic/critic-v1",
-				"--followup-framing",
+				"--followup-format",
 				"critique",
 				"--formulate-task",
 				"--",
@@ -2588,7 +2588,7 @@ export default function (pi: ExtensionAPI): void {
 	});
 
 	it("disabling during Critic initialization cancels the turn and never schedules Actor (formulate path)", async () => {
-		const harness = await createHarness({ config: { formulateTaskWithCritic: true } });
+		const harness = await createHarness({ config: { criticFormulatesTask: true } });
 		const gate = createInitGate();
 
 		let actorCalls = 0;
@@ -2620,7 +2620,7 @@ export default function (pi: ExtensionAPI): void {
 	});
 
 	it("does not revive a cancelled operation when re-enabled before it settles", async () => {
-		const harness = await createHarness({ config: { formulateTaskWithCritic: true } });
+		const harness = await createHarness({ config: { criticFormulatesTask: true } });
 		const gate = createInitGate();
 
 		let actorCalls = 0;
@@ -2718,7 +2718,7 @@ export default function (pi: ExtensionAPI): void {
 	}
 
 	it("drains a clarification accepted during Critic initialization before honoring finish_task in the initial formulation path", async () => {
-		const harness = await createHarness({ config: { formulateTaskWithCritic: true } });
+		const harness = await createHarness({ config: { criticFormulatesTask: true } });
 		const gate = createInitGate();
 
 		let actorCalls = 0;
@@ -2775,7 +2775,7 @@ export default function (pi: ExtensionAPI): void {
 	});
 
 	it("delivers pending clarifications to Critic before honoring submit_followup in the initial formulation path", async () => {
-		const harness = await createHarness({ config: { formulateTaskWithCritic: true } });
+		const harness = await createHarness({ config: { criticFormulatesTask: true } });
 		const gate = createInitGate();
 
 		const order: string[] = [];
@@ -2918,7 +2918,7 @@ export default function (pi: ExtensionAPI): void {
 	});
 
 	it("routes a non-blank checkpoint answer exclusively to Critic, verbatim, alongside queued clarifications", async () => {
-		const harness = await createHarness({ config: { criticReviewCheckpoint: true } });
+		const harness = await createHarness({ config: { askBeforeCriticReview: true } });
 		const checkpoint = createCheckpointUi();
 		await harness.session.bindExtensions({ mode: "tui", uiContext: checkpoint.ui });
 		checkpoint.answerWith(async () => "  padded checkpoint answer  ");
@@ -2965,7 +2965,7 @@ export default function (pi: ExtensionAPI): void {
 	});
 
 	it("continues the review without adding a clarification when the checkpoint answer is blank", async () => {
-		const harness = await createHarness({ config: { criticReviewCheckpoint: true } });
+		const harness = await createHarness({ config: { askBeforeCriticReview: true } });
 		const checkpoint = createCheckpointUi();
 		await harness.session.bindExtensions({ mode: "tui", uiContext: checkpoint.ui });
 		checkpoint.answerWith(async () => " \t ");
@@ -2993,7 +2993,7 @@ export default function (pi: ExtensionAPI): void {
 	});
 
 	it("continues the review when the checkpoint dialog is cancelled", async () => {
-		const harness = await createHarness({ config: { criticReviewCheckpoint: true } });
+		const harness = await createHarness({ config: { askBeforeCriticReview: true } });
 		const checkpoint = createCheckpointUi();
 		await harness.session.bindExtensions({ mode: "tui", uiContext: checkpoint.ui });
 		// Cancelled dialog: pi resolves input() with undefined.
@@ -3018,7 +3018,7 @@ export default function (pi: ExtensionAPI): void {
 	});
 
 	it("shows exactly one checkpoint per Actor review iteration with the same question, never on drain passes", async () => {
-		const harness = await createHarness({ config: { criticReviewCheckpoint: true } });
+		const harness = await createHarness({ config: { askBeforeCriticReview: true } });
 		const checkpoint = createCheckpointUi();
 		await harness.session.bindExtensions({ mode: "tui", uiContext: checkpoint.ui });
 		const answers = ["first addition", "second addition"];
@@ -3096,7 +3096,7 @@ export default function (pi: ExtensionAPI): void {
 
 	it("localizes the checkpoint question with the Critic locale", async () => {
 		const harness = await createHarness({
-			config: { criticReviewCheckpoint: true, criticLanguage: "ru" },
+			config: { askBeforeCriticReview: true, criticLanguage: "ru" },
 		});
 		const checkpoint = createCheckpointUi();
 		await harness.session.bindExtensions({ mode: "tui", uiContext: checkpoint.ui });
@@ -3117,7 +3117,7 @@ export default function (pi: ExtensionAPI): void {
 
 	it("skips the checkpoint in modes without interactive text input", async () => {
 		for (const mode of ["print", "rpc"] as const) {
-			const harness = await createHarness({ config: { criticReviewCheckpoint: true } });
+			const harness = await createHarness({ config: { askBeforeCriticReview: true } });
 			const checkpoint = createCheckpointUi();
 			await harness.session.bindExtensions({ mode, uiContext: checkpoint.ui });
 
@@ -3140,7 +3140,7 @@ export default function (pi: ExtensionAPI): void {
 	});
 
 	it("cancels the review when the task is disabled while the checkpoint dialog is open", async () => {
-		const harness = await createHarness({ config: { criticReviewCheckpoint: true } });
+		const harness = await createHarness({ config: { askBeforeCriticReview: true } });
 		const checkpoint = createCheckpointUi();
 		await harness.session.bindExtensions({ mode: "tui", uiContext: checkpoint.ui });
 
@@ -3189,7 +3189,7 @@ export default function (pi: ExtensionAPI): void {
 	});
 
 	it("releases the pending checkpoint dialog on task disable without any submitted answer", async () => {
-		const harness = await createHarness({ config: { criticReviewCheckpoint: true } });
+		const harness = await createHarness({ config: { askBeforeCriticReview: true } });
 		const checkpoint = createCheckpointUi();
 		await harness.session.bindExtensions({ mode: "tui", uiContext: checkpoint.ui });
 

@@ -44,8 +44,8 @@ Scenarios cover: basic verified completion under the default English
 configuration, controlled-defect repair via `submit_followup`, an explicit
 localization test (Actor English / Critic Russian), mid-task `steer`
 clarification routed only to the Critic in RPC mode, persistent sessions
-reopened with `--continue`, the `--max-iterations` cap, and
-`--followup-framing critique`.
+reopened with `--continue`, the `--max-critic-rounds` cap, and
+`--followup-format critique`.
 
 ## Retry policy and limits
 

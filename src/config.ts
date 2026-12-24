@@ -9,6 +9,7 @@ import {
 	SUBMIT_FOLLOWUP_TOOL_NAME,
 	type SupportedLocale,
 	getExplicitPromptOverrides,
+	getLocaleMessages,
 	resolveLocale,
 	resolveLocalizedPrompts,
 } from "./i18n.ts";
@@ -25,11 +26,17 @@ export { FINISH_TASK_TOOL_NAME, SUBMIT_FOLLOWUP_TOOL_NAME };
 export const CONFIG_FILE_NAME = "actor-critic.json";
 export const CONFIG_DIR_NAME = ".pi";
 
-export const FOLLOWUP_FRAMINGS = ["user", "critique"] as const;
-export type FollowupFraming = (typeof FOLLOWUP_FRAMINGS)[number];
+/** `user`: follow-ups are transparent user messages. `critique`: labeled `# Agent critique` notes. */
+export const FOLLOWUP_FORMATS = ["user", "critique"] as const;
+export type FollowupFormat = (typeof FOLLOWUP_FORMATS)[number];
 
-export const MID_TASK_TARGETS = ["critic", "actor"] as const;
-export type MidTaskInputTarget = (typeof MID_TASK_TARGETS)[number];
+/** Who receives user messages that arrive while the Actor is working. */
+export const MID_TASK_RECIPIENTS = ["critic", "actor"] as const;
+export type MidTaskInputRecipient = (typeof MID_TASK_RECIPIENTS)[number];
+
+/** Which agent's output is shown in the chat: both, only the Actor, or only the Critic. */
+export const DISPLAY_MODES = ["both", "actor", "critic"] as const;
+export type DisplayMode = (typeof DISPLAY_MODES)[number];
 
 export const THINKING_LEVELS: readonly ThinkingLevel[] = [
 	"off",
@@ -41,6 +48,8 @@ export const THINKING_LEVELS: readonly ThinkingLevel[] = [
 	"max",
 ];
 
+export const DEFAULT_CRITIC_TOOLS: readonly string[] = ["read", "bash", "grep", "find", "ls"];
+
 export type ActorCriticPromptsConfig = LocalePromptsSubset;
 
 export type PartialActorCriticPromptsConfig = {
@@ -49,11 +58,13 @@ export type PartialActorCriticPromptsConfig = {
 
 export interface ActorCriticConfig {
 	readonly enabled: boolean;
-	readonly followupFraming: FollowupFraming;
-	readonly midTaskInputTarget: MidTaskInputTarget;
-	readonly formulateTaskWithCritic: boolean;
-	readonly criticReviewCheckpoint: boolean;
-	readonly maxIterations: number;
+	readonly followupFormat: FollowupFormat;
+	readonly midTaskInputRecipient: MidTaskInputRecipient;
+	readonly criticFormulatesTask: boolean;
+	readonly askBeforeCriticReview: boolean;
+	readonly maxCriticRounds: number;
+	readonly displayMode: DisplayMode;
+	readonly languageRules: boolean;
 	readonly actorLanguage: SupportedLocale | undefined;
 	readonly criticLanguage: SupportedLocale | undefined;
 	readonly criticModel: string | undefined;
@@ -62,13 +73,16 @@ export interface ActorCriticConfig {
 	readonly prompts: ActorCriticPromptsConfig;
 }
 
+/** A configuration layer. `null` clears an inherited value; `undefined` leaves it untouched. */
 export interface PartialActorCriticConfig {
 	readonly enabled?: boolean | undefined;
-	readonly followupFraming?: FollowupFraming | undefined;
-	readonly midTaskInputTarget?: MidTaskInputTarget | undefined;
-	readonly formulateTaskWithCritic?: boolean | undefined;
-	readonly criticReviewCheckpoint?: boolean | undefined;
-	readonly maxIterations?: number | undefined;
+	readonly followupFormat?: FollowupFormat | undefined;
+	readonly midTaskInputRecipient?: MidTaskInputRecipient | undefined;
+	readonly criticFormulatesTask?: boolean | undefined;
+	readonly askBeforeCriticReview?: boolean | undefined;
+	readonly maxCriticRounds?: number | undefined;
+	readonly displayMode?: DisplayMode | undefined;
+	readonly languageRules?: boolean | undefined;
 	readonly actorLanguage?: string | null | undefined;
 	readonly criticLanguage?: string | null | undefined;
 	readonly criticModel?: string | null | undefined;
@@ -82,15 +96,15 @@ export const DEFAULT_PROMPTS: ActorCriticPromptsConfig = resolveLocalizedPrompts
 	undefined,
 );
 
-export const DEFAULT_CRITIC_TOOLS: readonly string[] = ["read", "bash", "grep", "find", "ls"];
-
 export const DEFAULT_CONFIG: ActorCriticConfig = {
 	enabled: true,
-	followupFraming: "user",
-	midTaskInputTarget: "critic",
-	formulateTaskWithCritic: false,
-	criticReviewCheckpoint: false,
-	maxIterations: 10,
+	followupFormat: "user",
+	midTaskInputRecipient: "critic",
+	criticFormulatesTask: false,
+	askBeforeCriticReview: false,
+	maxCriticRounds: 10,
+	displayMode: "both",
+	languageRules: false,
 	actorLanguage: undefined,
 	criticLanguage: undefined,
 	criticModel: undefined,
@@ -99,44 +113,44 @@ export const DEFAULT_CONFIG: ActorCriticConfig = {
 	prompts: DEFAULT_PROMPTS,
 };
 
+/** Old setting names that were renamed; configs using them fail with a pointer to the new name. */
+const RENAMED_SETTINGS: Readonly<Record<string, string>> = {
+	followupFraming: "followupFormat",
+	midTaskInputTarget: "midTaskInputRecipient",
+	formulateTaskWithCritic: "criticFormulatesTask",
+	criticReviewCheckpoint: "askBeforeCriticReview",
+	maxIterations: "maxCriticRounds",
+};
+
 export const EXTENSION_FLAGS = {
 	enable: "actor-critic",
 	disable: "no-actor-critic",
-	followupFraming: "followup-framing",
-	midTaskTarget: "mid-task-target",
+	followupFormat: "followup-format",
+	midTaskRecipient: "mid-task-recipient",
 	formulateTask: "formulate-task",
-	maxIterations: "max-iterations",
+	maxCriticRounds: "max-critic-rounds",
+	displayMode: "display-mode",
+	languageRules: "language-rules",
 	actorLanguage: "actor-language",
 	criticLanguage: "critic-language",
 	criticModel: "critic-model",
 	criticThinking: "critic-thinking",
 } as const;
 
-export function isFollowupFraming(value: unknown): value is FollowupFraming {
-	return typeof value === "string" && (FOLLOWUP_FRAMINGS as readonly string[]).includes(value);
+export function isFollowupFormat(value: unknown): value is FollowupFormat {
+	return typeof value === "string" && (FOLLOWUP_FORMATS as readonly string[]).includes(value);
 }
 
-export function isMidTaskInputTarget(value: unknown): value is MidTaskInputTarget {
-	return typeof value === "string" && (MID_TASK_TARGETS as readonly string[]).includes(value);
+export function isMidTaskInputRecipient(value: unknown): value is MidTaskInputRecipient {
+	return typeof value === "string" && (MID_TASK_RECIPIENTS as readonly string[]).includes(value);
+}
+
+export function isDisplayMode(value: unknown): value is DisplayMode {
+	return typeof value === "string" && (DISPLAY_MODES as readonly string[]).includes(value);
 }
 
 export function isThinkingLevel(value: unknown): value is ThinkingLevel {
 	return typeof value === "string" && (THINKING_LEVELS as readonly string[]).includes(value);
-}
-
-interface RawConfigRecord {
-	readonly enabled?: unknown;
-	readonly followupFraming?: unknown;
-	readonly midTaskInputTarget?: unknown;
-	readonly formulateTaskWithCritic?: unknown;
-	readonly criticReviewCheckpoint?: unknown;
-	readonly maxIterations?: unknown;
-	readonly actorLanguage?: unknown;
-	readonly criticLanguage?: unknown;
-	readonly criticModel?: unknown;
-	readonly criticThinkingLevel?: unknown;
-	readonly criticTools?: unknown;
-	readonly prompts?: unknown;
 }
 
 export interface ParsePartialConfigOptions {
@@ -144,69 +158,81 @@ export interface ParsePartialConfigOptions {
 	readonly allowTemplateFiles?: boolean | undefined;
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
+type RawRecord = Readonly<Record<string, unknown>>;
+
+function isPlainRecord(value: unknown): value is RawRecord {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function isPromptTemplateKey(key: string): key is PromptTemplateKey {
-	return Object.hasOwn(PROMPT_PLACEHOLDERS, key);
-}
-
-function parseNonEmptyString(value: unknown, fieldName: string): string {
-	if (typeof value !== "string" || value.trim().length === 0) {
-		throw new Error(`Invalid "${fieldName}": expected non-empty string`);
+function parseBoolean(value: unknown, key: string): boolean {
+	if (typeof value !== "boolean") {
+		throw new Error(`Invalid "${key}": expected boolean`);
 	}
 	return value;
 }
 
-function parseStringArray(value: unknown, fieldName: string): readonly string[] {
+function parseEnum<T extends string>(allowed: readonly T[]): (value: unknown, key: string) => T {
+	return (value, key) => {
+		if (typeof value !== "string" || !allowed.some((item) => item === value)) {
+			throw new Error(`Invalid "${key}": expected one of ${allowed.join(", ")}`);
+		}
+		return value as T;
+	};
+}
+
+function parseNonNegativeInt(value: unknown, key: string): number {
+	if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+		throw new Error(`Invalid "${key}": expected non-negative integer`);
+	}
+	return value;
+}
+
+function parseNonEmptyString(value: unknown, key: string): string {
+	if (typeof value !== "string" || value.trim().length === 0) {
+		throw new Error(`Invalid "${key}": expected non-empty string`);
+	}
+	return value.trim();
+}
+
+function parseLanguage(value: unknown, key: string): SupportedLocale | null {
+	return value === null ? null : resolveLocale(value, key);
+}
+
+function parseStringArray(value: unknown, key: string): readonly string[] {
 	if (!Array.isArray(value) || !value.every((item) => typeof item === "string")) {
-		throw new Error(`Invalid "${fieldName}": expected array of strings`);
+		throw new Error(`Invalid "${key}": expected array of strings`);
 	}
 	return value.map((item) => item.trim()).filter((item) => item.length > 0);
 }
 
-function parseNonNegativeInt(value: unknown, fieldName: string): number {
-	if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
-		throw new Error(`Invalid "${fieldName}": expected non-negative integer`);
-	}
-	return value;
-}
-
-function parseOptionalLanguageField(
-	value: unknown,
-	fieldName: string,
-): SupportedLocale | null | undefined {
-	if (value === undefined) {
-		return undefined;
-	}
-	if (value === null) {
-		return null;
-	}
-	return resolveLocale(value, fieldName);
-}
-
 function parsePromptsLayer(
-	rawPrompts: unknown,
-	options?: ResolveTemplateSourceOptions,
+	raw: unknown,
+	options: ResolveTemplateSourceOptions | undefined,
 ): ResolvedPromptOverrides {
-	if (!isPlainRecord(rawPrompts)) {
+	if (!isPlainRecord(raw)) {
 		throw new Error('Invalid "prompts": expected object');
 	}
-
 	const resolved: Partial<Record<PromptTemplateKey, string>> = {};
-	for (const [key, rawValue] of Object.entries(rawPrompts)) {
-		if (!isPromptTemplateKey(key)) {
+	for (const [key, rawValue] of Object.entries(raw)) {
+		if (!Object.hasOwn(PROMPT_PLACEHOLDERS, key)) {
 			throw new Error(`Unknown prompt key "prompts.${key}"`);
 		}
-		if (rawValue === undefined) {
-			continue;
+		const templateKey = key as PromptTemplateKey;
+		if (rawValue !== undefined) {
+			resolved[templateKey] = resolvePromptTemplateSource(templateKey, rawValue, options);
 		}
-		resolved[key] = resolvePromptTemplateSource(key, rawValue, options);
 	}
 	return resolved;
 }
 
+/** Keep only the keys whose value is not `undefined`. */
+function definedOnly<T extends object>(value: T): Partial<T> {
+	return Object.fromEntries(
+		Object.entries(value).filter(([, entry]) => entry !== undefined),
+	) as Partial<T>;
+}
+
+/** Parse one raw JSON object into a configuration layer. Throws on the first invalid field. */
 export function parsePartialConfig(
 	raw: unknown,
 	options?: ParsePartialConfigOptions,
@@ -214,192 +240,135 @@ export function parsePartialConfig(
 	if (!isPlainRecord(raw)) {
 		throw new Error("Configuration root must be a JSON object");
 	}
-	const record = raw as RawConfigRecord;
-
-	const enabled = record.enabled;
-	if (enabled !== undefined && typeof enabled !== "boolean") {
-		throw new Error('Invalid "enabled": expected boolean');
+	for (const [oldKey, newKey] of Object.entries(RENAMED_SETTINGS)) {
+		if (Object.hasOwn(raw, oldKey)) {
+			throw new Error(`Setting "${oldKey}" was renamed to "${newKey}"`);
+		}
 	}
 
-	const followupFraming = record.followupFraming;
-	if (followupFraming !== undefined && !isFollowupFraming(followupFraming)) {
-		throw new Error('Invalid "followupFraming": expected "user" or "critique"');
-	}
-
-	const midTaskInputTarget = record.midTaskInputTarget;
-	if (midTaskInputTarget !== undefined && !isMidTaskInputTarget(midTaskInputTarget)) {
-		throw new Error('Invalid "midTaskInputTarget": expected "critic" or "actor"');
-	}
-
-	const formulateTaskWithCritic = record.formulateTaskWithCritic;
-	if (formulateTaskWithCritic !== undefined && typeof formulateTaskWithCritic !== "boolean") {
-		throw new Error('Invalid "formulateTaskWithCritic": expected boolean');
-	}
-
-	const criticReviewCheckpoint = record.criticReviewCheckpoint;
-	if (criticReviewCheckpoint !== undefined && typeof criticReviewCheckpoint !== "boolean") {
-		throw new Error('Invalid "criticReviewCheckpoint": expected boolean');
-	}
-
-	const maxIterationsRaw = record.maxIterations;
-	const maxIterations =
-		maxIterationsRaw !== undefined
-			? parseNonNegativeInt(maxIterationsRaw, "maxIterations")
-			: undefined;
-
-	const actorLanguage = parseOptionalLanguageField(record.actorLanguage, "actorLanguage");
-	const criticLanguage = parseOptionalLanguageField(record.criticLanguage, "criticLanguage");
-
-	const criticModelRaw = record.criticModel;
-	const criticModel =
-		criticModelRaw === null
-			? null
-			: criticModelRaw !== undefined
-				? parseNonEmptyString(criticModelRaw, "criticModel")
-				: undefined;
-
-	const criticThinkingRaw = record.criticThinkingLevel;
-	if (criticThinkingRaw !== undefined && !isThinkingLevel(criticThinkingRaw)) {
-		throw new Error(`Invalid "criticThinkingLevel": expected one of ${THINKING_LEVELS.join(", ")}`);
-	}
-
-	const criticToolsRaw = record.criticTools;
-	const criticTools =
-		criticToolsRaw !== undefined ? parseStringArray(criticToolsRaw, "criticTools") : undefined;
-
-	const prompts =
-		record.prompts !== undefined
-			? parsePromptsLayer(record.prompts, {
-					baseDir: options?.baseDir,
-					allowFiles: options?.allowTemplateFiles,
-				})
-			: undefined;
+	const optional = <T>(key: string, parse: (value: unknown, key: string) => T): T | undefined =>
+		raw[key] === undefined ? undefined : parse(raw[key], key);
 
 	return {
-		enabled,
-		followupFraming,
-		midTaskInputTarget,
-		formulateTaskWithCritic,
-		criticReviewCheckpoint,
-		maxIterations,
-		actorLanguage,
-		criticLanguage,
-		criticModel,
-		criticThinkingLevel: criticThinkingRaw,
-		criticTools,
-		prompts,
+		enabled: optional("enabled", parseBoolean),
+		followupFormat: optional("followupFormat", parseEnum(FOLLOWUP_FORMATS)),
+		midTaskInputRecipient: optional("midTaskInputRecipient", parseEnum(MID_TASK_RECIPIENTS)),
+		criticFormulatesTask: optional("criticFormulatesTask", parseBoolean),
+		askBeforeCriticReview: optional("askBeforeCriticReview", parseBoolean),
+		maxCriticRounds: optional("maxCriticRounds", parseNonNegativeInt),
+		displayMode: optional("displayMode", parseEnum(DISPLAY_MODES)),
+		languageRules: optional("languageRules", parseBoolean),
+		actorLanguage: optional("actorLanguage", parseLanguage),
+		criticLanguage: optional("criticLanguage", parseLanguage),
+		criticModel: optional("criticModel", (value, key) =>
+			value === null ? null : parseNonEmptyString(value, key),
+		),
+		criticThinkingLevel: optional("criticThinkingLevel", parseEnum(THINKING_LEVELS)),
+		criticTools: optional("criticTools", parseStringArray),
+		prompts:
+			raw["prompts"] === undefined
+				? undefined
+				: parsePromptsLayer(raw["prompts"], {
+						baseDir: options?.baseDir,
+						allowFiles: options?.allowTemplateFiles,
+					}),
 	};
 }
 
+/** Explicit `prompts.*` overrides present in a config (values differing from the locale defaults). */
 function extractExplicitPromptOverrides(base: ActorCriticConfig): ResolvedPromptOverrides {
 	const registered = getExplicitPromptOverrides(base.prompts);
-	const baseDefaults = resolveLocalizedPrompts(base.actorLanguage, base.criticLanguage);
+	const localeDefaults = resolveLocalizedPrompts(base.actorLanguage, base.criticLanguage);
 	const merged: Partial<Record<PromptTemplateKey, string>> = { ...registered };
-
 	for (const key of Object.keys(PROMPT_PLACEHOLDERS) as PromptTemplateKey[]) {
-		if (merged[key] !== undefined) {
-			continue;
-		}
-		const currentVal = base.prompts[key];
-		const defaultVal = baseDefaults[key];
-		if (typeof currentVal === "string" && currentVal !== defaultVal) {
-			merged[key] = currentVal;
+		const current = base.prompts[key];
+		if (merged[key] === undefined && current !== undefined && current !== localeDefaults[key]) {
+			merged[key] = current;
 		}
 	}
-
 	return merged;
 }
 
+/** `null` clears the language, `undefined` keeps the current value, anything else is resolved. */
+function resolveLanguageField(
+	next: string | null | undefined,
+	key: string,
+	current: SupportedLocale | undefined,
+): SupportedLocale | undefined {
+	if (next === undefined) {
+		return current;
+	}
+	return next === null ? undefined : resolveLocale(next, key);
+}
+
+/** `null` clears the model override, `undefined` keeps the current value. */
+function resolveModelField(
+	next: string | null | undefined,
+	current: string | undefined,
+): string | undefined {
+	if (next === undefined) {
+		return current;
+	}
+	return next === null ? undefined : parseNonEmptyString(next, "criticModel");
+}
+
+/**
+ * Explicit language rules for both agents. Each agent writes to the user in its own
+ * language and to the other agent in that agent's language.
+ */
+function buildLanguageRuleOverrides(
+	actorLanguage: SupportedLocale | undefined,
+	criticLanguage: SupportedLocale | undefined,
+): ResolvedPromptOverrides {
+	const actorLabel = getLocaleMessages(actorLanguage).languageLabel;
+	const criticLabel = getLocaleMessages(criticLanguage).languageLabel;
+	return {
+		actorLanguageInstruction: `Language rules: write all messages to the user in ${actorLabel}; write all messages to the Critic in ${criticLabel}.`,
+		criticLanguageInstruction: `Language rules: write all messages to the user in ${criticLabel}; write all messages to the Actor in ${actorLabel}.`,
+	};
+}
+
+/** Merge layers in precedence order (later wins) and resolve localized prompts. */
 export function mergeConfigs(
 	base: ActorCriticConfig,
 	...layers: readonly (PartialActorCriticConfig | undefined)[]
 ): ActorCriticConfig {
-	return mergeConfigsWithOptions(undefined, base, ...layers);
-}
-
-function mergeConfigsWithOptions(
-	templateOptions: ResolveTemplateSourceOptions | undefined,
-	base: ActorCriticConfig,
-	...layers: readonly (PartialActorCriticConfig | undefined)[]
-): ActorCriticConfig {
-	let enabled = base.enabled;
-	let followupFraming = base.followupFraming;
-	let midTaskInputTarget = base.midTaskInputTarget;
-	let formulateTaskWithCritic = base.formulateTaskWithCritic;
-	let criticReviewCheckpoint = base.criticReviewCheckpoint;
-	let maxIterations = base.maxIterations;
-	let actorLanguage = base.actorLanguage;
-	let criticLanguage = base.criticLanguage;
-	let criticModel = base.criticModel;
-	let criticThinkingLevel = base.criticThinkingLevel;
-	let criticTools: readonly string[] = [...base.criticTools];
+	const { prompts: _basePrompts, ...baseSettings } = base;
+	let settings: Omit<ActorCriticConfig, "prompts"> = baseSettings;
 	let promptOverrides: ResolvedPromptOverrides = extractExplicitPromptOverrides(base);
 
 	for (const layer of layers) {
 		if (layer === undefined) {
 			continue;
 		}
-		if (layer.enabled !== undefined) {
-			enabled = layer.enabled;
-		}
-		if (layer.followupFraming !== undefined) {
-			followupFraming = layer.followupFraming;
-		}
-		if (layer.midTaskInputTarget !== undefined) {
-			midTaskInputTarget = layer.midTaskInputTarget;
-		}
-		if (layer.formulateTaskWithCritic !== undefined) {
-			formulateTaskWithCritic = layer.formulateTaskWithCritic;
-		}
-		if (layer.criticReviewCheckpoint !== undefined) {
-			criticReviewCheckpoint = layer.criticReviewCheckpoint;
-		}
-		if (layer.maxIterations !== undefined) {
-			maxIterations = parseNonNegativeInt(layer.maxIterations, "maxIterations");
-		}
-		if (layer.actorLanguage === null) {
-			actorLanguage = undefined;
-		} else if (layer.actorLanguage !== undefined) {
-			actorLanguage = resolveLocale(layer.actorLanguage, "actorLanguage");
-		}
-		if (layer.criticLanguage === null) {
-			criticLanguage = undefined;
-		} else if (layer.criticLanguage !== undefined) {
-			criticLanguage = resolveLocale(layer.criticLanguage, "criticLanguage");
-		}
-		if (layer.criticModel === null) {
-			criticModel = undefined;
-		} else if (layer.criticModel !== undefined) {
-			criticModel = parseNonEmptyString(layer.criticModel, "criticModel");
-		}
-		if (layer.criticThinkingLevel !== undefined) {
-			criticThinkingLevel = layer.criticThinkingLevel;
-		}
-		if (layer.criticTools !== undefined) {
-			criticTools = [...layer.criticTools];
-		}
-		if (layer.prompts !== undefined) {
-			const resolvedLayerPrompts = parsePromptsLayer(layer.prompts, templateOptions);
-			promptOverrides = {
-				...promptOverrides,
-				...resolvedLayerPrompts,
-			};
+		const { prompts, actorLanguage, criticLanguage, criticModel, ...scalars } = layer;
+		settings = Object.assign({}, settings, definedOnly(scalars), {
+			actorLanguage: resolveLanguageField(actorLanguage, "actorLanguage", settings.actorLanguage),
+			criticLanguage: resolveLanguageField(
+				criticLanguage,
+				"criticLanguage",
+				settings.criticLanguage,
+			),
+			criticModel: resolveModelField(criticModel, settings.criticModel),
+		});
+		if (prompts !== undefined) {
+			promptOverrides = { ...promptOverrides, ...parsePromptsLayer(prompts, undefined) };
 		}
 	}
 
+	const languageRuleOverrides =
+		settings.languageRules &&
+		(settings.actorLanguage !== undefined || settings.criticLanguage !== undefined)
+			? buildLanguageRuleOverrides(settings.actorLanguage, settings.criticLanguage)
+			: {};
+
 	return {
-		enabled,
-		followupFraming,
-		midTaskInputTarget,
-		formulateTaskWithCritic,
-		criticReviewCheckpoint,
-		maxIterations,
-		actorLanguage,
-		criticLanguage,
-		criticModel,
-		criticThinkingLevel,
-		criticTools,
-		prompts: resolveLocalizedPrompts(actorLanguage, criticLanguage, promptOverrides),
+		...settings,
+		criticTools: [...settings.criticTools],
+		prompts: resolveLocalizedPrompts(settings.actorLanguage, settings.criticLanguage, {
+			...languageRuleOverrides,
+			...promptOverrides,
+		}),
 	};
 }
 
@@ -407,123 +376,112 @@ export function readConfigFileIfExists(filePath: string): PartialActorCriticConf
 	if (!existsSync(filePath)) {
 		return undefined;
 	}
-	const text = readFileSync(filePath, "utf-8");
-	const parsed: unknown = JSON.parse(text);
-	return parsePartialConfig(parsed, {
-		baseDir: dirname(filePath),
-		allowTemplateFiles: true,
-	});
+	const parsed: unknown = JSON.parse(readFileSync(filePath, "utf-8"));
+	return parsePartialConfig(parsed, { baseDir: dirname(filePath), allowTemplateFiles: true });
 }
 
 export function registerExtensionFlags(pi: ExtensionAPI): void {
-	pi.registerFlag(EXTENSION_FLAGS.enable, {
-		description: "Enable the Actor-Critic loop",
-		type: "boolean",
-	});
-	pi.registerFlag(EXTENSION_FLAGS.disable, {
-		description: "Disable the Actor-Critic loop",
-		type: "boolean",
-	});
-	pi.registerFlag(EXTENSION_FLAGS.followupFraming, {
-		description: "How Critic follow-ups are presented to Actor (user | critique)",
-		type: "string",
-	});
-	pi.registerFlag(EXTENSION_FLAGS.midTaskTarget, {
-		description: "Recipient for mid-task user inputs (critic | actor)",
-		type: "string",
-	});
-	pi.registerFlag(EXTENSION_FLAGS.formulateTask, {
-		description: "Have Critic formulate Actor's initial task from user query",
-		type: "boolean",
-	});
-	pi.registerFlag(EXTENSION_FLAGS.maxIterations, {
-		description: "Maximum Critic follow-up iterations per task (0 = unlimited)",
-		type: "string",
-	});
-	pi.registerFlag(EXTENSION_FLAGS.actorLanguage, {
-		description:
-			"Language preference for Actor; defaults to English with no extra instructions (en, ru, zh-CN, es, pt, fr, de, ja, ko, ar, hi)",
-		type: "string",
-	});
-	pi.registerFlag(EXTENSION_FLAGS.criticLanguage, {
-		description:
-			"Language preference for Critic; defaults to English with no extra instructions (en, ru, zh-CN, es, pt, fr, de, ja, ko, ar, hi)",
-		type: "string",
-	});
-	pi.registerFlag(EXTENSION_FLAGS.criticModel, {
-		description: "Model override for Critic (provider/model-id)",
-		type: "string",
-	});
-	pi.registerFlag(EXTENSION_FLAGS.criticThinking, {
-		description: "Thinking level override for Critic (off|minimal|low|medium|high|xhigh|max)",
-		type: "string",
-	});
+	const flags: readonly [string, string, "boolean" | "string"][] = [
+		[EXTENSION_FLAGS.enable, "Enable the Actor-Critic loop", "boolean"],
+		[EXTENSION_FLAGS.disable, "Disable the Actor-Critic loop", "boolean"],
+		[
+			EXTENSION_FLAGS.followupFormat,
+			"Critic follow-up format for Actor (user | critique)",
+			"string",
+		],
+		[
+			EXTENSION_FLAGS.midTaskRecipient,
+			"Recipient of mid-task user input (critic | actor)",
+			"string",
+		],
+		[
+			EXTENSION_FLAGS.formulateTask,
+			"Have Critic formulate Actor's initial task from user query",
+			"boolean",
+		],
+		[
+			EXTENSION_FLAGS.maxCriticRounds,
+			"Maximum Critic follow-up rounds per task (0 = unlimited)",
+			"string",
+		],
+		[EXTENSION_FLAGS.displayMode, "Which agent output to show (both | actor | critic)", "string"],
+		[
+			EXTENSION_FLAGS.languageRules,
+			"Add explicit per-recipient language rules to both agents",
+			"boolean",
+		],
+		[
+			EXTENSION_FLAGS.actorLanguage,
+			"Actor language (en, ru, zh-CN, es, pt, fr, de, ja, ko, ar, hi)",
+			"string",
+		],
+		[
+			EXTENSION_FLAGS.criticLanguage,
+			"Critic language (en, ru, zh-CN, es, pt, fr, de, ja, ko, ar, hi)",
+			"string",
+		],
+		[EXTENSION_FLAGS.criticModel, "Model override for Critic (provider/model-id)", "string"],
+		[
+			EXTENSION_FLAGS.criticThinking,
+			"Thinking level override for Critic (off|minimal|low|medium|high|xhigh|max)",
+			"string",
+		],
+	];
+	for (const [name, description, type] of flags) {
+		pi.registerFlag(name, { description, type });
+	}
 }
 
+function readStringFlag(pi: ExtensionAPI, name: string): string | undefined {
+	const value = pi.getFlag(name);
+	if (value === undefined) {
+		return undefined;
+	}
+	if (typeof value !== "string") {
+		throw new Error(`Invalid --${name}: expected a value`);
+	}
+	const trimmed = value.trim();
+	return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/** Build the configuration layer from CLI flags. Invalid values throw. */
 export function readFlagConfigLayer(pi: ExtensionAPI): PartialActorCriticConfig {
-	const enableFlag = pi.getFlag(EXTENSION_FLAGS.enable);
-	const disableFlag = pi.getFlag(EXTENSION_FLAGS.disable);
+	const enabled =
+		pi.getFlag(EXTENSION_FLAGS.disable) === true
+			? false
+			: pi.getFlag(EXTENSION_FLAGS.enable) === true
+				? true
+				: undefined;
 
-	let enabled: boolean | undefined;
-	if (disableFlag === true) {
-		enabled = false;
-	} else if (enableFlag === true) {
-		enabled = true;
-	}
+	const flagValue = <T>(name: string, parse: (value: string, flag: string) => T): T | undefined => {
+		const raw = readStringFlag(pi, name);
+		return raw === undefined ? undefined : parse(raw, `--${name}`);
+	};
 
-	const framingFlag = pi.getFlag(EXTENSION_FLAGS.followupFraming);
-	if (framingFlag !== undefined && !isFollowupFraming(framingFlag)) {
-		throw new Error(`Invalid --${EXTENSION_FLAGS.followupFraming}: expected "user" or "critique"`);
-	}
-
-	const targetFlag = pi.getFlag(EXTENSION_FLAGS.midTaskTarget);
-	if (targetFlag !== undefined && !isMidTaskInputTarget(targetFlag)) {
-		throw new Error(`Invalid --${EXTENSION_FLAGS.midTaskTarget}: expected "critic" or "actor"`);
-	}
-
-	const formulateFlag = pi.getFlag(EXTENSION_FLAGS.formulateTask);
-	const formulateTaskWithCritic = formulateFlag === true ? true : undefined;
-
-	const maxIterFlag = pi.getFlag(EXTENSION_FLAGS.maxIterations);
-	let maxIterations: number | undefined;
-	if (typeof maxIterFlag === "string" && maxIterFlag.trim().length > 0) {
-		const parsed = Number(maxIterFlag);
-		maxIterations = parseNonNegativeInt(parsed, `--${EXTENSION_FLAGS.maxIterations}`);
-	}
-
-	const actorLangFlag = pi.getFlag(EXTENSION_FLAGS.actorLanguage);
-	const actorLanguage =
-		actorLangFlag !== undefined
-			? resolveLocale(actorLangFlag, `--${EXTENSION_FLAGS.actorLanguage}`)
-			: undefined;
-
-	const criticLangFlag = pi.getFlag(EXTENSION_FLAGS.criticLanguage);
-	const criticLanguage =
-		criticLangFlag !== undefined
-			? resolveLocale(criticLangFlag, `--${EXTENSION_FLAGS.criticLanguage}`)
-			: undefined;
-
-	const modelFlag = pi.getFlag(EXTENSION_FLAGS.criticModel);
-	const criticModel =
-		typeof modelFlag === "string" && modelFlag.trim().length > 0 ? modelFlag.trim() : undefined;
-
-	const thinkingFlag = pi.getFlag(EXTENSION_FLAGS.criticThinking);
-	if (thinkingFlag !== undefined && !isThinkingLevel(thinkingFlag)) {
-		throw new Error(
-			`Invalid --${EXTENSION_FLAGS.criticThinking}: expected one of ${THINKING_LEVELS.join(", ")}`,
-		);
-	}
+	const formulate = pi.getFlag(EXTENSION_FLAGS.formulateTask) === true ? true : undefined;
+	const languageRules = pi.getFlag(EXTENSION_FLAGS.languageRules) === true ? true : undefined;
 
 	return {
 		enabled,
-		followupFraming: framingFlag,
-		midTaskInputTarget: targetFlag,
-		formulateTaskWithCritic,
-		maxIterations,
-		actorLanguage,
-		criticLanguage,
-		criticModel,
-		criticThinkingLevel: thinkingFlag,
+		followupFormat: flagValue(EXTENSION_FLAGS.followupFormat, parseEnum(FOLLOWUP_FORMATS)),
+		midTaskInputRecipient: flagValue(
+			EXTENSION_FLAGS.midTaskRecipient,
+			parseEnum(MID_TASK_RECIPIENTS),
+		),
+		criticFormulatesTask: formulate,
+		maxCriticRounds: flagValue(EXTENSION_FLAGS.maxCriticRounds, (value, flag) =>
+			parseNonNegativeInt(Number(value), flag),
+		),
+		displayMode: flagValue(EXTENSION_FLAGS.displayMode, parseEnum(DISPLAY_MODES)),
+		languageRules,
+		actorLanguage: flagValue(EXTENSION_FLAGS.actorLanguage, (value, flag) =>
+			resolveLocale(value, flag),
+		),
+		criticLanguage: flagValue(EXTENSION_FLAGS.criticLanguage, (value, flag) =>
+			resolveLocale(value, flag),
+		),
+		criticModel: readStringFlag(pi, EXTENSION_FLAGS.criticModel),
+		criticThinkingLevel: flagValue(EXTENSION_FLAGS.criticThinking, parseEnum(THINKING_LEVELS)),
 	};
 }
 
@@ -531,7 +489,7 @@ export interface LoadConfigOptions {
 	readonly cwd: string;
 	readonly isProjectTrusted: boolean;
 	readonly agentDir?: string | undefined;
-	readonly programmatic?: PartialActorCriticConfig | undefined;
+	readonly programmatic?: unknown;
 	readonly flags?: PartialActorCriticConfig | undefined;
 	readonly runtime?: PartialActorCriticConfig | undefined;
 }
@@ -541,29 +499,27 @@ export interface LoadConfigResult {
 	readonly warnings: readonly string[];
 }
 
+function describeError(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+/** Load global, trusted-project, programmatic, flag, and runtime layers into one config. */
 export function loadEffectiveConfig(options: LoadConfigOptions): LoadConfigResult {
 	const warnings: string[] = [];
-	const agentDir = options.agentDir ?? getAgentDir();
-	const globalPath = join(agentDir, CONFIG_FILE_NAME);
+	const globalPath = join(options.agentDir ?? getAgentDir(), CONFIG_FILE_NAME);
 	const projectPath = join(options.cwd, CONFIG_DIR_NAME, CONFIG_FILE_NAME);
 
-	let globalLayer: PartialActorCriticConfig | undefined;
-	try {
-		globalLayer = readConfigFileIfExists(globalPath);
-	} catch (error) {
-		const message = error instanceof Error ? error.message : String(error);
-		warnings.push(`Failed to load ${globalPath}: ${message}`);
-	}
-
-	let projectLayer: PartialActorCriticConfig | undefined;
-	if (options.isProjectTrusted) {
+	const loadFile = (path: string): PartialActorCriticConfig | undefined => {
 		try {
-			projectLayer = readConfigFileIfExists(projectPath);
+			return readConfigFileIfExists(path);
 		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			warnings.push(`Failed to load ${projectPath}: ${message}`);
+			warnings.push(`Failed to load ${path}: ${describeError(error)}`);
+			return undefined;
 		}
-	}
+	};
+
+	const globalLayer = loadFile(globalPath);
+	const projectLayer = options.isProjectTrusted ? loadFile(projectPath) : undefined;
 
 	let programmaticLayer: PartialActorCriticConfig | undefined;
 	if (options.programmatic !== undefined) {
@@ -573,16 +529,11 @@ export function loadEffectiveConfig(options: LoadConfigOptions): LoadConfigResul
 				allowTemplateFiles: true,
 			});
 		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			warnings.push(`Invalid programmatic actor-critic config: ${message}`);
+			warnings.push(`Invalid programmatic actor-critic config: ${describeError(error)}`);
 		}
 	}
 
-	const config = mergeConfigsWithOptions(
-		{
-			baseDir: options.isProjectTrusted ? options.cwd : undefined,
-			allowFiles: true,
-		},
+	const config = mergeConfigs(
 		DEFAULT_CONFIG,
 		globalLayer,
 		projectLayer,
@@ -590,6 +541,5 @@ export function loadEffectiveConfig(options: LoadConfigOptions): LoadConfigResul
 		options.flags,
 		options.runtime,
 	);
-
 	return { config, warnings };
 }

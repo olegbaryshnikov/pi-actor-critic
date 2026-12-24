@@ -9,12 +9,14 @@ import type {
 import { type AutocompleteItem, Box, Text } from "@earendil-works/pi-tui";
 import {
 	type ActorCriticConfig,
-	FOLLOWUP_FRAMINGS,
-	type FollowupFraming,
-	MID_TASK_TARGETS,
+	DISPLAY_MODES,
+	FOLLOWUP_FORMATS,
+	type FollowupFormat,
+	MID_TASK_RECIPIENTS,
 	type PartialActorCriticConfig,
-	isFollowupFraming,
-	isMidTaskInputTarget,
+	isDisplayMode,
+	isFollowupFormat,
+	isMidTaskInputRecipient,
 	loadEffectiveConfig,
 	mergeConfigs,
 	parsePartialConfig,
@@ -41,18 +43,21 @@ export {
 	DEFAULT_CONFIG,
 	DEFAULT_CRITIC_TOOLS,
 	DEFAULT_PROMPTS,
+	DISPLAY_MODES,
+	type DisplayMode,
 	EXTENSION_FLAGS,
 	FINISH_TASK_TOOL_NAME,
-	FOLLOWUP_FRAMINGS,
-	type FollowupFraming,
-	isFollowupFraming,
-	isMidTaskInputTarget,
+	FOLLOWUP_FORMATS,
+	type FollowupFormat,
+	isDisplayMode,
+	isFollowupFormat,
+	isMidTaskInputRecipient,
 	isThinkingLevel,
 	type LoadConfigOptions,
 	type LoadConfigResult,
 	loadEffectiveConfig,
-	MID_TASK_TARGETS,
-	type MidTaskInputTarget,
+	MID_TASK_RECIPIENTS,
+	type MidTaskInputRecipient,
 	mergeConfigs,
 	type ParsePartialConfigOptions,
 	type PartialActorCriticConfig,
@@ -120,6 +125,22 @@ export const CRITIQUE_MESSAGE_TYPE = "actor-critic-critique";
 export const REVIEW_ENTRY_TYPE = "actor-critic-review";
 export const COMPLETION_ENTRY_TYPE = "actor-critic-completion";
 const STATUS_KEY = "actor-critic";
+const CRITIC_WIDGET_KEY = "actor-critic-critic";
+
+/** Critic-produced output shown to the user (review of an Actor iteration, or final completion). */
+interface CriticOutput {
+	readonly kind: "review" | "completion";
+	readonly text: string;
+	readonly iteration?: number | undefined;
+}
+
+function formatCriticWidget(output: CriticOutput): string[] {
+	const heading =
+		output.kind === "review"
+			? `[Critic review${output.iteration !== undefined ? ` #${String(output.iteration)}` : ""}]`
+			: "[Critic]";
+	return [heading, ...output.text.split("\n")];
+}
 
 export const LOOP_OUTCOMES = ["finished", "inconclusive", "error", "max_iterations"] as const;
 
@@ -164,7 +185,7 @@ interface TransientTask {
 interface PendingActorFollowUp {
 	readonly text: string;
 	readonly review?: string | undefined;
-	readonly framing: FollowupFraming;
+	readonly format: FollowupFormat;
 	readonly iteration: number;
 }
 
@@ -276,8 +297,13 @@ const SUBCOMMANDS = [
 	"status",
 	"on",
 	"off",
-	"framing user",
-	"framing critique",
+	"followup user",
+	"followup critique",
+	"display both",
+	"display actor",
+	"display critic",
+	"language-rules on",
+	"language-rules off",
 	"mid-task critic",
 	"mid-task actor",
 	"formulate on",
@@ -482,6 +508,40 @@ export function createActorCriticExtension(
 			return box;
 		}
 
+		/**
+		 * Shows Critic output according to `displayMode`:
+		 * - `both`: inline Critic boxes in the transcript (default);
+		 * - `critic`: TUI pins the latest Critic output in a widget above the editor;
+		 * - `actor`: Critic output is hidden from the UI (still sent to the Actor/session).
+		 */
+		function presentCriticOutput(ctx: ExtensionContext, output: CriticOutput): void {
+			if (config.displayMode === "actor") {
+				return;
+			}
+			if (ctx.mode === "tui" && config.displayMode === "critic") {
+				ctx.ui.setWidget(CRITIC_WIDGET_KEY, formatCriticWidget(output));
+				return;
+			}
+			if (output.kind === "review") {
+				pi.appendEntry<ReviewEntryData>(REVIEW_ENTRY_TYPE, {
+					review: output.text,
+					...(output.iteration !== undefined ? { iteration: output.iteration } : {}),
+				});
+			} else {
+				pi.appendEntry<CompletionEntryData>(COMPLETION_ENTRY_TYPE, { message: output.text });
+			}
+			if (ctx.mode === "tui") {
+				return;
+			}
+			if (ctx.hasUI) {
+				ctx.ui.notify(output.text, "info");
+				return;
+			}
+			if (ctx.mode === "print") {
+				console.error(`[${output.kind === "review" ? "Critic review" : "Critic"}] ${output.text}`);
+			}
+		}
+
 		function deliverReviewNote(
 			ctx: ExtensionContext,
 			review: string | undefined,
@@ -490,35 +550,12 @@ export function createActorCriticExtension(
 			if (review === undefined || review.trim().length === 0) {
 				return;
 			}
-			pi.appendEntry<ReviewEntryData>(REVIEW_ENTRY_TYPE, {
-				review,
-				...(iteration !== undefined ? { iteration } : {}),
-			});
-			if (ctx.mode === "tui") {
-				return;
-			}
-			if (ctx.hasUI) {
-				ctx.ui.notify(review, "info");
-				return;
-			}
-			if (ctx.mode === "print") {
-				console.error(`[Critic review] ${review}`);
-			}
+			presentCriticOutput(ctx, { kind: "review", text: review, iteration });
 		}
 
 		function deliverCompletionMessage(ctx: ExtensionContext, summary: string | undefined): void {
 			const message = resolveCompletionMessage(config.prompts, summary);
-			pi.appendEntry<CompletionEntryData>(COMPLETION_ENTRY_TYPE, { message });
-			if (ctx.mode === "tui") {
-				return;
-			}
-			if (ctx.hasUI) {
-				ctx.ui.notify(message, "info");
-				return;
-			}
-			if (ctx.mode === "print") {
-				console.error(`[Critic] ${message}`);
-			}
+			presentCriticOutput(ctx, { kind: "completion", text: message });
 		}
 
 		pi.registerMessageRenderer<CritiqueMessageDetails>(
@@ -569,7 +606,7 @@ export function createActorCriticExtension(
 
 		pi.registerCommand("actor-critic", {
 			description:
-				"Inspect or configure Actor-Critic loop (status | on | off | framing <user|critique> | mid-task <critic|actor> | formulate <on|off> | actor-lang <locale|default> | critic-lang <locale|default> | model <provider/model|default> | max <n>)",
+				"Inspect or configure Actor-Critic loop (status | on | off | followup <user|critique> | display <both|actor|critic> | language-rules <on|off> | mid-task <critic|actor> | formulate <on|off> | actor-lang <locale|default> | critic-lang <locale|default> | model <provider/model|default> | max <n>)",
 			getArgumentCompletions: (prefix: string): AutocompleteItem[] | null => {
 				const matches = SUBCOMMANDS.filter((cmd) => cmd.startsWith(prefix)).map((cmd) => ({
 					value: cmd,
@@ -582,10 +619,12 @@ export function createActorCriticExtension(
 				if (trimmed.length === 0 || trimmed === "status") {
 					const summary = [
 						`enabled: ${String(config.enabled)}`,
-						`followupFraming: ${config.followupFraming}`,
-						`midTaskInputTarget: ${config.midTaskInputTarget}`,
-						`formulateTaskWithCritic: ${String(config.formulateTaskWithCritic)}`,
-						`maxIterations: ${String(config.maxIterations)}`,
+						`followupFormat: ${config.followupFormat}`,
+						`displayMode: ${config.displayMode}`,
+						`languageRules: ${String(config.languageRules)}`,
+						`midTaskInputRecipient: ${config.midTaskInputRecipient}`,
+						`criticFormulatesTask: ${String(config.criticFormulatesTask)}`,
+						`maxCriticRounds: ${String(config.maxCriticRounds)}`,
 						`actorLanguage: ${config.actorLanguage ?? "(default)"}`,
 						`criticLanguage: ${config.criticLanguage ?? "(default)"}`,
 						`criticModel: ${config.criticModel ?? "(same as actor)"}`,
@@ -608,26 +647,26 @@ export function createActorCriticExtension(
 						resetLoopTransientState();
 						await critic.abort();
 					}
-				} else if (sub === "framing") {
-					if (!isFollowupFraming(arg)) {
+				} else if (sub === "followup") {
+					if (!isFollowupFormat(arg)) {
 						reportDiagnostic(
 							ctx,
-							`Usage: /actor-critic framing <${FOLLOWUP_FRAMINGS.join("|")}>`,
+							`Usage: /actor-critic followup <${FOLLOWUP_FORMATS.join("|")}>`,
 							"warning",
 						);
 						return;
 					}
-					runtimeOverrides = { ...runtimeOverrides, followupFraming: arg };
+					runtimeOverrides = { ...runtimeOverrides, followupFormat: arg };
 				} else if (sub === "mid-task") {
-					if (!isMidTaskInputTarget(arg)) {
+					if (!isMidTaskInputRecipient(arg)) {
 						reportDiagnostic(
 							ctx,
-							`Usage: /actor-critic mid-task <${MID_TASK_TARGETS.join("|")}>`,
+							`Usage: /actor-critic mid-task <${MID_TASK_RECIPIENTS.join("|")}>`,
 							"warning",
 						);
 						return;
 					}
-					runtimeOverrides = { ...runtimeOverrides, midTaskInputTarget: arg };
+					runtimeOverrides = { ...runtimeOverrides, midTaskInputRecipient: arg };
 				} else if (sub === "formulate") {
 					if (arg !== "on" && arg !== "off") {
 						reportDiagnostic(ctx, "Usage: /actor-critic formulate <on|off>", "warning");
@@ -635,7 +674,7 @@ export function createActorCriticExtension(
 					}
 					runtimeOverrides = {
 						...runtimeOverrides,
-						formulateTaskWithCritic: arg === "on",
+						criticFormulatesTask: arg === "on",
 					};
 				} else if (sub === "actor-lang" || sub === "critic-lang") {
 					const fieldName = sub === "actor-lang" ? "actorLanguage" : "criticLanguage";
@@ -659,6 +698,22 @@ export function createActorCriticExtension(
 							return;
 						}
 					}
+				} else if (sub === "display") {
+					if (!isDisplayMode(arg)) {
+						reportDiagnostic(
+							ctx,
+							`Usage: /actor-critic display <${DISPLAY_MODES.join("|")}>`,
+							"warning",
+						);
+						return;
+					}
+					runtimeOverrides = { ...runtimeOverrides, displayMode: arg };
+				} else if (sub === "language-rules") {
+					if (arg !== "on" && arg !== "off") {
+						reportDiagnostic(ctx, "Usage: /actor-critic language-rules <on|off>", "warning");
+						return;
+					}
+					runtimeOverrides = { ...runtimeOverrides, languageRules: arg === "on" };
 				} else if (sub === "model") {
 					if (arg === undefined) {
 						reportDiagnostic(ctx, "Usage: /actor-critic model <provider/model|default>", "warning");
@@ -674,7 +729,7 @@ export function createActorCriticExtension(
 						reportDiagnostic(ctx, "Usage: /actor-critic max <non-negative integer>", "warning");
 						return;
 					}
-					runtimeOverrides = { ...runtimeOverrides, maxIterations: parsed };
+					runtimeOverrides = { ...runtimeOverrides, maxCriticRounds: parsed };
 				} else {
 					reportDiagnostic(
 						ctx,
@@ -750,7 +805,7 @@ export function createActorCriticExtension(
 
 			// Mid-task user clarifications: route exclusively to Critic when configured
 			if (loopActive && event.source !== "extension") {
-				if (config.midTaskInputTarget === "critic") {
+				if (config.midTaskInputRecipient === "critic") {
 					// Only steer once the prompt is actually in flight. A clarification
 					// that arrives while the Critic is still initializing (or has not
 					// dispatched its prompt yet) must be queued so the review loop can
@@ -779,7 +834,7 @@ export function createActorCriticExtension(
 			iterationCount = 0;
 			const operationGenerationAtStart = operationGeneration;
 
-			if (config.formulateTaskWithCritic) {
+			if (config.criticFormulatesTask) {
 				const includeInstruction = !critic.hasStartedDialog;
 				const formulatePayload = buildCriticFormulatePrompt(
 					config.prompts,
@@ -998,7 +1053,7 @@ export function createActorCriticExtension(
 			// cancels the review, while merely dismissing the dialog leaves
 			// the generation current and the review continues.
 			let checkpointAnswer: string | undefined;
-			if (config.criticReviewCheckpoint) {
+			if (config.askBeforeCriticReview) {
 				const checkpointGeneration = operationGeneration;
 				const dialog = new AbortController();
 				pendingCheckpointDialog = dialog;
@@ -1149,13 +1204,13 @@ export function createActorCriticExtension(
 				return undefined;
 			}
 
-			if (config.maxIterations > 0 && iterationCount >= config.maxIterations) {
+			if (config.maxCriticRounds > 0 && iterationCount >= config.maxCriticRounds) {
 				recordOutcome("max_iterations");
 				resetLoopTransientState();
 				updateStatusUi(ctx);
 				reportDiagnostic(
 					ctx,
-					`Actor-Critic reached maxIterations (${String(config.maxIterations)}).`,
+					`Actor-Critic reached maxCriticRounds (${String(config.maxCriticRounds)}).`,
 					"warning",
 				);
 				return undefined;
@@ -1167,7 +1222,7 @@ export function createActorCriticExtension(
 			pendingFollowUpToActor = {
 				text: decision.followUp,
 				...(decision.review !== undefined ? { review: decision.review } : {}),
-				framing: config.followupFraming,
+				format: config.followupFormat,
 				iteration: iterationCount,
 			};
 			updateStatusUi(ctx);
@@ -1188,7 +1243,7 @@ export function createActorCriticExtension(
 
 			deliverReviewNote(ctx, next.review, next.iteration);
 
-			if (next.framing === "user") {
+			if (next.format === "user") {
 				expectingExtensionFollowUpCount += 1;
 				pi.sendUserMessage(next.text);
 			} else {
@@ -1196,7 +1251,7 @@ export function createActorCriticExtension(
 					{
 						customType: CRITIQUE_MESSAGE_TYPE,
 						content: formatCritiqueMessage(config.prompts, next.text),
-						display: true,
+						display: config.displayMode === "both",
 						details: { iteration: next.iteration },
 					},
 					{ triggerTurn: true },

@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+- **Breaking (renames)**: `followupFraming` → `followupFormat`, `midTaskInputTarget` → `midTaskInputRecipient`, `formulateTaskWithCritic` → `criticFormulatesTask`, `criticReviewCheckpoint` → `askBeforeCriticReview`, `maxIterations` → `maxCriticRounds`. Old names fail with a message naming the replacement. CLI flags and `/actor-critic` subcommands follow the same names (`followup`, `mid-task-recipient`, `max-critic-rounds`).
+- New `displayMode` (`both` | `actor` | `critic`), `--display-mode`, `/actor-critic display`.
+- New `languageRules` (`--language-rules`, `/actor-critic language-rules`) adding explicit per-recipient language rules to both agents.
+- Refactored configuration layer: one raw-to-resolved merge path, explicit typed field parsers.
+
 ## [0.1.0]
 
 Initial release of the `pi-actor-critic` extension for `@earendil-works/pi-coding-agent`:
