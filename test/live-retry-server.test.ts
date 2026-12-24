@@ -1,11 +1,11 @@
-import { type Server, createServer } from "node:http";
+import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+	executeWithRetries,
 	LIVE_RETRY_LIMITS,
 	type RetryLimits,
 	SCENARIO_DEADLINE_MS,
-	executeWithRetries,
 } from "./live/live-retry.ts";
 
 interface StubServer {

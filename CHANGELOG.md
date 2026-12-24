@@ -1,5 +1,37 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed settings
+
+Old names are rejected with a hint to the new one. Flags and `/actor-critic` use the same names.
+
+| Before                    | Now               |
+| ------------------------- | ----------------- |
+| `followupFraming`         | `followupAs`      |
+| `midTaskInputTarget`      | `midTaskInput`    |
+| `formulateTaskWithCritic` | `criticFirst`     |
+| `criticReviewCheckpoint`  | `askBeforeReview` |
+| `maxIterations`           | `maxRounds`       |
+| `criticThinkingLevel`     | `criticThinking`  |
+
+Unknown settings are now errors, and all problems of a file are reported at once.
+
+### Added
+
+- Live panel with everything the Critic writes and runs, and a permanent log of each turn.
+- `show`: see both agents, only the Actor, or only the Critic.
+- `bilingual`: explicit language rules for both agents.
+- `/actor-critic reset`.
+
+### Fixed
+
+- Escape did nothing while the Critic was working, so a slow or stuck Critic blocked pi.
+- A `/critic` note was lost if it arrived while the Critic was starting.
+- A message that arrived while the Critic was deciding made the whole task fail.
+- When `maxRounds` was reached, the last follow-up was thrown away without showing it.
+- Extra reviews caused by notes sent the Actor's whole output again.
+
 ## [0.1.0]
 
 Initial release of the `pi-actor-critic` extension for `@earendil-works/pi-coding-agent`:

@@ -3,24 +3,24 @@ import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
-	readFileSync,
 	readdirSync,
+	readFileSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
-import { type IncomingMessage, type Server, type ServerResponse, createServer } from "node:http";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+	abortableSleep,
+	executeWithRetries,
 	LIVE_RETRY_LIMITS,
 	type RetryAttemptRecord,
 	type RetryLimits,
 	type RetryOutcomeKind,
 	SCENARIO_DEADLINE_MS,
-	abortableSleep,
-	executeWithRetries,
 } from "./live-retry.ts";
 
 // -----------------------------------------------------------------------------
@@ -263,7 +263,7 @@ export const SCENARIO_IDS = [
 	"03-formulate-mixed-lang",
 	"04-mid-task-clarification",
 	"05-persistent-session-reopen",
-	"06-max-iterations-cap",
+	"06-max-critic-rounds-cap",
 	"07-critique-framing",
 ] as const;
 
@@ -1629,7 +1629,7 @@ async function main(): Promise<void> {
 				extensionPath,
 				cwd,
 				agentDir,
-				extraArgs: ["--no-session", "--followup-framing", "user"],
+				extraArgs: ["--no-session", "--followup-format", "user"],
 				prompt: taskPrompt,
 				timeoutMs: CHILD_PROCESS_TIMEOUT_MS,
 				proxy,
@@ -1815,7 +1815,7 @@ async function main(): Promise<void> {
 				agentDir,
 				extraArgs: [
 					"--no-session",
-					"--formulate-task",
+					"--critic-first",
 					"--actor-language",
 					"en",
 					"--critic-language",
@@ -1946,7 +1946,7 @@ async function main(): Promise<void> {
 				endpoint: LIVE_CHAT_COMPLETIONS_URL,
 				mode: "print",
 				fixtureDescription:
-					"slug.mjs with Russian user query, Critic task formulation (--formulate-task), Russian review notes on stderr, English Actor prompt",
+					"slug.mjs with Russian user query, Critic task formulation (--critic-first), Russian review notes on stderr, English Actor prompt",
 				taskPrompt,
 				durationMs: Date.now() - startMs,
 				requestCount: requests.length,
@@ -2263,10 +2263,10 @@ async function main(): Promise<void> {
 		}
 
 		// =========================================================================
-		// SCENARIO 6: Bounded maxIterations limit confirming no extra Actor turn & no false completion
+		// SCENARIO 6: Bounded maxRounds limit confirming no extra Actor turn & no false completion
 		// =========================================================================
-		if (shouldRun("06-max-iterations-cap")) {
-			console.log("[live] Running 06-max-iterations-cap...");
+		if (shouldRun("06-max-critic-rounds-cap")) {
+			console.log("[live] Running 06-max-critic-rounds-cap...");
 			const startMs = Date.now();
 			const cwd = makeFixtureDir("06-maxiter");
 			const agentDir = makeFixtureDir("06-agent");
@@ -2285,9 +2285,9 @@ async function main(): Promise<void> {
 				"utf-8",
 			);
 
-			// With --max-iterations 1:
+			// With --max-rounds 1:
 			// - Critic Turn 1 sees stepTwo() missing -> submit_followup #1 allowed (iterationCount becomes 1) -> Actor Turn 2 adds stepTwo()
-			// - Critic Turn 2 sees stepThree() missing -> submit_followup #2 hits maxIterations (1) -> loop stops immediately without scheduling Actor Turn 3 or reporting completion!
+			// - Critic Turn 2 sees stepThree() missing -> submit_followup #2 hits maxRounds (1) -> loop stops immediately without scheduling Actor Turn 3 or reporting completion!
 			proxy.beginScenario({
 				maxRequests: SCENARIO_MAX_ATTEMPTS,
 				onBeforeCriticTurn: (criticTurn) => {
@@ -2326,7 +2326,7 @@ async function main(): Promise<void> {
 				extensionPath,
 				cwd,
 				agentDir,
-				extraArgs: ["--session-dir", sessionDir, "--max-iterations", "1"],
+				extraArgs: ["--session-dir", sessionDir, "--max-rounds", "1"],
 				prompt: taskPrompt,
 				timeoutMs: CHILD_PROCESS_TIMEOUT_MS,
 				proxy,
@@ -2358,7 +2358,7 @@ async function main(): Promise<void> {
 			);
 
 			const reportedMaxIterationsWarning = run.stderr.includes(
-				"[actor-critic] Actor-Critic reached maxIterations (1).",
+				"[actor-critic] Actor-Critic reached maxRounds (1).",
 			);
 			const noFalseCompletionReported = !/^\[Critic\]\s+/m.test(run.stderr);
 			recordCheck(
@@ -2390,14 +2390,14 @@ async function main(): Promise<void> {
 				transportInconclusive: proxy.attemptLog.some((a) => a.status === undefined),
 			});
 			results.push({
-				id: "06-max-iterations-cap",
+				id: "06-max-critic-rounds-cap",
 				title:
-					"Bounded maxIterations=1 stops loop without scheduling extra Actor turn or falsely reporting completion",
+					"Bounded maxRounds=1 stops loop without scheduling extra Actor turn or falsely reporting completion",
 				model: LIVE_MODEL_ID,
 				endpoint: LIVE_CHAT_COMPLETIONS_URL,
 				mode: "print",
 				fixtureDescription:
-					"Staged check.mjs requiring stepTwo on Critic Turn 1 and stepThree on Critic Turn 2 under --max-iterations 1",
+					"Staged check.mjs requiring stepTwo on Critic Turn 1 and stepThree on Critic Turn 2 under --max-rounds 1",
 				taskPrompt,
 				durationMs: Date.now() - startMs,
 				requestCount: requests.length,
@@ -2411,12 +2411,12 @@ async function main(): Promise<void> {
 				requests,
 			});
 			console.log(
-				`[live] 06-max-iterations-cap -> ${scenarioOutcome.toUpperCase()} (${String(requests.length)} requests, ${String(proxy.consumedAttempts)} upstream attempts)`,
+				`[live] 06-max-critic-rounds-cap -> ${scenarioOutcome.toUpperCase()} (${String(requests.length)} requests, ${String(proxy.consumedAttempts)} upstream attempts)`,
 			);
 		}
 
 		// =========================================================================
-		// SCENARIO 7: Controlled defect repair with `--followup-framing critique`
+		// SCENARIO 7: Controlled defect repair with `--followup-format critique`
 		//             (`# Agent critique` header delivered to Actor; review excluded)
 		// =========================================================================
 		if (shouldRun("07-critique-framing")) {
@@ -2469,7 +2469,7 @@ async function main(): Promise<void> {
 				extensionPath,
 				cwd,
 				agentDir,
-				extraArgs: ["--no-session", "--followup-framing", "critique"],
+				extraArgs: ["--no-session", "--followup-format", "critique"],
 				prompt: taskPrompt,
 				timeoutMs: CHILD_PROCESS_TIMEOUT_MS,
 				proxy,
@@ -2574,7 +2574,7 @@ async function main(): Promise<void> {
 				endpoint: LIVE_CHAT_COMPLETIONS_URL,
 				mode: "print",
 				fixtureDescription:
-					"truncate.mjs where custom 3rd suffix parameter check unlocks before Critic review 1 under --followup-framing critique",
+					"truncate.mjs where custom 3rd suffix parameter check unlocks before Critic review 1 under --followup-format critique",
 				taskPrompt,
 				durationMs: Date.now() - startMs,
 				requestCount: requests.length,

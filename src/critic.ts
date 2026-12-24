@@ -1,81 +1,41 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
+import { setTimeout as delay } from "node:timers/promises";
 import type { Api, AssistantMessage, ImageContent, Model } from "@earendil-works/pi-ai";
 import {
 	type AgentSession,
+	type AgentSessionEvent,
+	createAgentSession,
 	DefaultResourceLoader,
+	defineTool,
 	type ExtensionContext,
-	type ModelRegistry,
-	ModelRuntime,
+	getAgentDir,
+	type ModelRuntime,
 	SessionManager,
 	SettingsManager,
 	type ToolDefinition,
 	type UsageRecord,
-	createAgentSession,
-	defineTool,
-	getAgentDir,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import type { Settings } from "./config.ts";
 import {
-	type ActorCriticConfig,
-	FINISH_TASK_TOOL_NAME,
-	SUBMIT_FOLLOWUP_TOOL_NAME,
-} from "./config.ts";
-import { extractAssistantText } from "./prompts.ts";
+	type Decision,
+	decide,
+	FINISH_TOOL,
+	FOLLOWUP_TOOL,
+	failed,
+	messageOf,
+	readDecision,
+} from "./core/decision.ts";
+import { type Feed, formatDuration } from "./core/feed.ts";
+import { assistantText } from "./transcript.ts";
 
-export type CriticDecision =
-	| {
-			readonly kind: "finished";
-			readonly summary?: string | undefined;
-	  }
-	| {
-			readonly kind: "followup";
-			readonly followUp: string;
-			readonly review?: string | undefined;
-			readonly source?: "tool" | "plain_text" | undefined;
-	  }
-	| {
-			readonly kind: "inconclusive";
-			readonly reason: string;
-	  }
-	| {
-			readonly kind: "aborted_or_error";
-			readonly reason: string;
-	  };
+const HANDOFF_TOOLS: readonly string[] = [FOLLOWUP_TOOL, FINISH_TOOL];
 
-export interface CriticRunnerOptions {
-	readonly modelRuntime?: ModelRuntime | undefined;
-	readonly agentDir?: string | undefined;
-}
+/** How long a stopped session may take to become idle before it is replaced. */
+const STOP_GRACE_MS = 1000;
 
-interface SubmitFollowupDetails {
-	readonly accepted: boolean;
-	readonly prompt?: string | undefined;
-	readonly review?: string | undefined;
-}
-
-interface FinishTaskDetails {
-	readonly finished: true;
-	readonly summary?: string | undefined;
-}
-
-type RecordedHandoff =
-	| {
-			readonly kind: "followup";
-			readonly prompt: string;
-			readonly review?: string | undefined;
-	  }
-	| {
-			readonly kind: "finished";
-			readonly summary?: string | undefined;
-	  }
-	| {
-			readonly kind: "invalid";
-			readonly reason: string;
-	  };
-
-const submitFollowupSchema = Type.Object({
+const followupSchema = Type.Object({
 	prompt: Type.String({
 		description:
 			"Exact actionable task or required changes for the other coding agent (only when work remains; never use to confirm completion)",
@@ -88,7 +48,7 @@ const submitFollowupSchema = Type.Object({
 	),
 });
 
-const finishTaskSchema = Type.Object({
+const finishSchema = Type.Object({
 	summary: Type.Optional(
 		Type.String({
 			description:
@@ -97,171 +57,273 @@ const finishTaskSchema = Type.Object({
 	),
 });
 
-function isModelRuntime(value: unknown): value is ModelRuntime {
-	if (value instanceof ModelRuntime) {
-		return true;
-	}
-	if (typeof value !== "object" || value === null) {
-		return false;
-	}
-	const candidate = value as {
-		readonly getModel?: unknown;
-		readonly streamSimple?: unknown;
-		readonly hasConfiguredAuth?: unknown;
-		readonly getAuth?: unknown;
-	};
-	return (
-		typeof candidate.getModel === "function" &&
-		typeof candidate.streamSimple === "function" &&
-		typeof candidate.hasConfiguredAuth === "function" &&
-		typeof candidate.getAuth === "function"
-	);
+export interface CriticOptions {
+	readonly modelRuntime?: ModelRuntime | undefined;
+	readonly agentDir?: string | undefined;
+	readonly onUsage: (record: UsageRecord) => void;
 }
 
-function extractModelRuntime(registry: ModelRegistry): ModelRuntime | undefined {
-	const candidate: unknown = Reflect.get(registry, "runtime");
-	return isModelRuntime(candidate) ? candidate : undefined;
+export interface CriticInput {
+	readonly text: string;
+	readonly images: readonly ImageContent[];
 }
 
-export function resolveCriticModel(
+/** State of the Critic turn that is running now. */
+interface Turn {
+	readonly abort: AbortController;
+	/** The prompt has reached the session, so new user input can steer it. */
+	isDispatched: boolean;
+	/** Handoff calls since the last user message. A valid turn has exactly one. */
+	decisions: Decision[];
+	handoffError: string;
+	lastMessage: AssistantMessage | undefined;
+}
+
+/** pi keeps its model runtime private on the registry; reusing it shares logins with the Actor. */
+function sharedModelRuntime(ctx: ExtensionContext): ModelRuntime | undefined {
+	const runtime: unknown = Reflect.get(ctx.modelRegistry, "runtime");
+	const isRuntime = typeof runtime === "object" && runtime !== null && "getAuth" in runtime;
+	return isRuntime ? (runtime as ModelRuntime) : undefined;
+}
+
+export function resolveModel(
 	ctx: ExtensionContext,
-	configuredModel: string | undefined,
+	name: string | undefined,
 ): Model<Api> | undefined {
-	if (configuredModel === undefined) {
+	if (name === undefined) {
 		return ctx.model;
 	}
-
-	const trimmed = configuredModel.trim();
-	const slashIndex = trimmed.indexOf("/");
-	if (slashIndex !== -1) {
-		const provider = trimmed.slice(0, slashIndex);
-		const modelId = trimmed.slice(slashIndex + 1);
-		const exact = ctx.modelRegistry.find(provider, modelId);
-		if (exact !== undefined) {
-			return exact;
-		}
-	}
-
+	const [provider = "", ...rest] = name.split("/");
 	const available = ctx.modelRegistry.getAvailable();
-	const exactAvailable = available.find((model) => model.id === trimmed);
-	if (exactAvailable !== undefined) {
-		return exactAvailable;
+	const wanted = name.toLowerCase();
+	const model =
+		ctx.modelRegistry.find(provider, rest.join("/")) ??
+		available.find(({ id }) => id === name) ??
+		ctx.modelRegistry.getAll().find(({ id }) => id === name) ??
+		available.find((item) => `${item.provider}/${item.id}`.toLowerCase() === wanted) ??
+		available.find(({ id }) => id.toLowerCase().includes(wanted));
+	if (model === undefined) {
+		throw new Error(`Critic model "${name}" could not be resolved`);
 	}
-
-	const allModels = ctx.modelRegistry.getAll();
-	const exactCatalog = allModels.find((model) => model.id === trimmed);
-	if (exactCatalog !== undefined) {
-		return exactCatalog;
-	}
-
-	const lower = trimmed.toLowerCase();
-	const fuzzyAvailable = available.find(
-		(model) =>
-			model.id.toLowerCase().includes(lower) ||
-			`${model.provider}/${model.id}`.toLowerCase() === lower,
-	);
-	if (fuzzyAvailable !== undefined) {
-		return fuzzyAvailable;
-	}
-
-	throw new Error(`Critic model "${configuredModel}" could not be resolved`);
+	return model;
 }
 
-export class CriticRunner {
-	readonly #explicitModelRuntime: ModelRuntime | undefined;
-	readonly #explicitAgentDir: string | undefined;
+/** What the Critic is writing right now, including a follow-up that is still being composed. */
+function draftOf(message: AssistantMessage): string {
+	const written = message.content.flatMap((block) => {
+		if (block.type === "text") {
+			return [block.text];
+		}
+		return block.type === "toolCall" && HANDOFF_TOOLS.includes(block.name)
+			? Object.values(block.arguments).filter((value) => typeof value === "string")
+			: [];
+	});
+	const thinking = message.content.flatMap((block) =>
+		block.type === "thinking" ? [block.thinking] : [],
+	);
+	return (written.length > 0 ? written : thinking).join("\n");
+}
+
+/** The Critic: a second, persistent pi session that reviews the Actor's work. */
+export class Critic {
+	readonly #options: CriticOptions;
 	#session: AgentSession | undefined;
-	#restoredSessionFile: string | undefined;
-	#hasStartedDialog = false;
-	#isRunningTurn = false;
-	#promptDispatched = false;
-	#abortRequestedInTurn = false;
-	#handoffCallsInTurn: RecordedHandoff[] = [];
+	#sessionFile: string | undefined;
+	#hasStarted = false;
+	#turn: Turn | undefined;
+	/** Settles when a stopped session is idle again or has been dropped. */
+	#stopping: Promise<void> = Promise.resolve();
 
-	public constructor(options?: CriticRunnerOptions) {
-		this.#explicitModelRuntime = options?.modelRuntime;
-		this.#explicitAgentDir = options?.agentDir;
+	constructor(options: CriticOptions) {
+		this.#options = options;
 	}
 
-	public get hasStartedDialog(): boolean {
-		return this.#hasStartedDialog;
+	/** The Critic has seen a first message, so it already knows its role. */
+	get hasStarted(): boolean {
+		return this.#hasStarted;
 	}
 
-	/**
-	 * True while a Critic turn is accepted but not yet settled: this includes
-	 * session initialization (`#ensureSession`), which can take a noticeable
-	 * amount of time. Callers must treat an initializing turn as running so
-	 * that aborts and steering are not silently dropped.
-	 */
-	public get isRunning(): boolean {
-		return this.#isRunningTurn;
+	/** New user input can join the running turn. False while the session is still loading. */
+	get canSteer(): boolean {
+		return this.#turn?.isDispatched === true;
 	}
 
-	/**
-	 * True only once the prompt has actually been handed to the session.
-	 * Steering before that point would queue alongside the prompt instead of
-	 * becoming part of the request, so callers must queue it themselves.
-	 */
-	public get canSteer(): boolean {
-		return this.#isRunningTurn && this.#promptDispatched;
+	get sessionFile(): string | undefined {
+		return this.#sessionFile;
 	}
 
-	public get sessionFile(): string | undefined {
-		return this.#session?.sessionFile ?? this.#restoredSessionFile;
+	restore(sessionFile: string | undefined, hasStarted: boolean): void {
+		this.#sessionFile = sessionFile;
+		this.#hasStarted = hasStarted;
 	}
 
-	public get session(): AgentSession | undefined {
-		return this.#session;
-	}
-
-	public restoreState(params: {
-		readonly criticSessionFile?: string | undefined;
-		readonly hasStartedDialog: boolean;
-	}): void {
-		this.#restoredSessionFile = params.criticSessionFile;
-		this.#hasStartedDialog = params.hasStartedDialog;
-	}
-
-	public async steer(text: string, images?: readonly ImageContent[] | undefined): Promise<boolean> {
-		if (this.#session === undefined || !this.canSteer) {
-			return false;
-		}
-		await this.#session.steer(text, images !== undefined ? [...images] : undefined, {
-			source: "extension",
-		});
-		return true;
+	async steer({ text, images }: CriticInput): Promise<void> {
+		await this.#session?.steer(text, [...images], { source: "extension" });
 	}
 
 	/**
-	 * Cancel the current turn, including a turn that is still initializing its
-	 * session. The flag is checked again after initialization completes, so an
-	 * abort during `#ensureSession` prevents the prompt from ever being sent.
+	 * Stops the running turn. `run` returns at once, even while the session is still loading or if
+	 * the model provider does not react.
 	 */
-	public async abort(): Promise<void> {
-		if (this.#isRunningTurn) {
-			this.#abortRequestedInTurn = true;
-		}
-		if (this.#session !== undefined && this.#isRunningTurn) {
-			await this.#session.abort();
+	abort(): void {
+		if (this.#turn !== undefined) {
+			this.#turn.abort.abort();
+			this.#stopping = this.#stopSession(this.#session);
 		}
 	}
 
-	public dispose(): void {
-		if (this.#session !== undefined) {
-			this.#session.dispose();
+	async #stopSession(session: AgentSession | undefined): Promise<void> {
+		if (session === undefined) {
+			return;
+		}
+		const isIdle = await Promise.race([
+			session.abort().then(() => true),
+			delay(STOP_GRACE_MS, false, { ref: false }),
+		]);
+		if (!isIdle && this.#session === session) {
+			// The next turn reopens the session file. Without one, the Critic starts from scratch.
+			session.dispose();
 			this.#session = undefined;
+			this.#hasStarted = this.#sessionFile !== undefined;
 		}
-		this.#restoredSessionFile = undefined;
-		this.#hasStartedDialog = false;
-		this.#isRunningTurn = false;
-		this.#promptDispatched = false;
-		this.#abortRequestedInTurn = false;
-		this.#handoffCallsInTurn = [];
 	}
 
-	#createSubmitFollowupTool(): ToolDefinition<typeof submitFollowupSchema, SubmitFollowupDetails> {
-		return defineTool<typeof submitFollowupSchema, SubmitFollowupDetails>({
-			name: SUBMIT_FOLLOWUP_TOOL_NAME,
+	dispose(): void {
+		this.#session?.dispose();
+		this.#session = undefined;
+		this.#sessionFile = undefined;
+		this.#hasStarted = false;
+		this.#turn = undefined;
+	}
+
+	async run(
+		ctx: ExtensionContext,
+		settings: Settings,
+		input: CriticInput,
+		feed: Feed,
+	): Promise<Decision> {
+		const turn: Turn = {
+			abort: new AbortController(),
+			isDispatched: false,
+			decisions: [],
+			handoffError: "",
+			lastMessage: undefined,
+		};
+		// Set before the session loads: "off" and notes that arrive meanwhile must see a running turn.
+		this.#turn = turn;
+		const stopped = new Promise<void>((resolve) => {
+			turn.abort.signal.addEventListener("abort", () => resolve(), { once: true });
+		});
+		try {
+			await Promise.race([this.#work(ctx, settings, turn, input, feed), stopped]);
+			return turn.abort.signal.aborted ? failed("Critic was stopped.") : readTurn(turn);
+		} catch (error) {
+			return failed(messageOf(error));
+		} finally {
+			if (this.#turn === turn) {
+				this.#turn = undefined;
+			}
+		}
+	}
+
+	async #work(
+		ctx: ExtensionContext,
+		settings: Settings,
+		turn: Turn,
+		input: CriticInput,
+		feed: Feed,
+	): Promise<void> {
+		await this.#stopping;
+		const session = await this.#open(ctx, settings);
+		if (!turn.abort.signal.aborted) {
+			await this.#prompt(session, turn, input, feed);
+		}
+	}
+
+	async #prompt(session: AgentSession, turn: Turn, input: CriticInput, feed: Feed): Promise<void> {
+		const unsubscribe = session.subscribe((event) => this.#observe(event, turn, feed));
+		turn.isDispatched = true;
+		try {
+			await session.prompt(input.text, {
+				expandPromptTemplates: false,
+				...(input.images.length > 0 ? { images: [...input.images] } : {}),
+			});
+		} finally {
+			unsubscribe();
+			this.#hasStarted ||= session.messages.length > 0;
+			this.#sessionFile = session.sessionFile;
+		}
+	}
+
+	#observe(event: AgentSessionEvent, turn: Turn, feed: Feed): void {
+		switch (event.type) {
+			case "message_start":
+				if (event.message.role === "user") {
+					// A note arrived: whatever was decided before it no longer counts.
+					turn.decisions = [];
+				}
+				break;
+			case "message_update":
+				if (event.message.role === "assistant") {
+					feed.stream(draftOf(event.message));
+				}
+				break;
+			case "message_end":
+				if (event.message.role === "assistant") {
+					turn.lastMessage = event.message;
+					feed.text(assistantText(event.message));
+					const { provider, model, usage } = event.message;
+					this.#options.onUsage({ kind: "critic", provider, model, usage, note: "actor-critic" });
+				}
+				break;
+			case "tool_execution_start":
+				if (!HANDOFF_TOOLS.includes(event.toolName)) {
+					feed.toolStarted(event.toolCallId, event.toolName, event.args);
+				}
+				break;
+			case "tool_execution_end":
+				feed.toolEnded(event.toolCallId, event.isError);
+				if (event.isError && HANDOFF_TOOLS.includes(event.toolName)) {
+					turn.handoffError = `Critic called ${event.toolName} with invalid arguments.`;
+				}
+				break;
+			case "auto_retry_start":
+				feed.notice(
+					`${event.errorMessage} (retry ${event.attempt}/${event.maxAttempts} in ${formatDuration(event.delayMs)})`,
+				);
+				break;
+			case "compaction_start":
+				feed.notice("Compacting the Critic's context");
+				break;
+		}
+	}
+
+	#handoff(tool: string, args: Readonly<Record<string, unknown>>, signal: AbortSignal | undefined) {
+		const turn = this.#turn;
+		if (signal?.aborted === true || turn === undefined || turn.abort.signal.aborted) {
+			return {
+				content: [{ type: "text" as const, text: "Aborted." }],
+				details: {},
+				terminate: true,
+			};
+		}
+		const decision = readDecision(tool, args);
+		turn.decisions.push(decision);
+		const reply = {
+			followup: "Follow-up submitted for the other agent.",
+			finished: "Task marked as finished.",
+			failed: `Invalid ${tool} call: prompt must be non-blank.`,
+		}[decision.kind];
+		return {
+			content: [{ type: "text" as const, text: reply }],
+			details: decision,
+			terminate: true,
+		};
+	}
+
+	#handoffTools(): ToolDefinition[] {
+		const followup = defineTool({
+			name: FOLLOWUP_TOOL,
 			label: "Submit Follow-Up",
 			description:
 				"Send actionable work or required changes to the other coding agent when work remains. Do NOT call this tool when the task is already satisfied — call finish_task instead.",
@@ -271,58 +333,11 @@ export class CriticRunner {
 				"Call submit_followup ONLY when the other coding agent still needs to create, modify, or fix something; every submit_followup call triggers another coding-agent turn.",
 				"Never call submit_followup to confirm that an implementation is correct or that no further action is needed — call finish_task instead.",
 			],
-			parameters: submitFollowupSchema,
-			execute: async (_toolCallId, params, signal) => {
-				if (signal?.aborted === true || this.#abortRequestedInTurn) {
-					return {
-						content: [{ type: "text", text: "Aborted." }],
-						details: { accepted: false },
-						terminate: true,
-					};
-				}
-
-				if (params.prompt.trim().length === 0) {
-					this.#handoffCallsInTurn.push({
-						kind: "invalid",
-						reason: `Critic called ${SUBMIT_FOLLOWUP_TOOL_NAME} with a blank prompt.`,
-					});
-					return {
-						content: [
-							{
-								type: "text",
-								text: `Invalid ${SUBMIT_FOLLOWUP_TOOL_NAME} call: prompt must be non-blank.`,
-							},
-						],
-						details: { accepted: false },
-						terminate: true,
-					};
-				}
-
-				const review =
-					params.review !== undefined && params.review.trim().length > 0
-						? params.review
-						: undefined;
-				this.#handoffCallsInTurn.push({
-					kind: "followup",
-					prompt: params.prompt,
-					...(review !== undefined ? { review } : {}),
-				});
-				return {
-					content: [{ type: "text", text: "Follow-up submitted for the other agent." }],
-					details: {
-						accepted: true,
-						prompt: params.prompt,
-						...(review !== undefined ? { review } : {}),
-					},
-					terminate: true,
-				};
-			},
+			parameters: followupSchema,
+			execute: async (_id, args, signal) => this.#handoff(FOLLOWUP_TOOL, args, signal),
 		});
-	}
-
-	#createFinishTaskTool(): ToolDefinition<typeof finishTaskSchema, FinishTaskDetails> {
-		return defineTool<typeof finishTaskSchema, FinishTaskDetails>({
-			name: FINISH_TASK_TOOL_NAME,
+		const finish = defineTool({
+			name: FINISH_TOOL,
 			label: "Finish Task",
 			description:
 				"Conclude the Actor-Critic loop immediately once workspace verification confirms the task is completely satisfied and no further changes are needed.",
@@ -332,96 +347,36 @@ export class CriticRunner {
 				"Once workspace checks confirm the task is satisfied, call finish_task immediately (putting any brief verification summary in summary) instead of calling submit_followup.",
 				"Before calling finish_task, verify target files and checks directly in the workspace rather than assuming they already exist or pass.",
 			],
-			parameters: finishTaskSchema,
-			execute: async (_toolCallId, params, signal) => {
-				if (signal?.aborted === true || this.#abortRequestedInTurn) {
-					return {
-						content: [{ type: "text", text: "Aborted." }],
-						details: { finished: true },
-						terminate: true,
-					};
-				}
-				const summary =
-					params.summary !== undefined && params.summary.trim().length > 0
-						? params.summary
-						: undefined;
-				this.#handoffCallsInTurn.push({
-					kind: "finished",
-					...(summary !== undefined ? { summary } : {}),
-				});
-				return {
-					content: [{ type: "text", text: "Task marked as finished." }],
-					details: {
-						finished: true,
-						summary: params.summary,
-					},
-					terminate: true,
-				};
-			},
+			parameters: finishSchema,
+			execute: async (_id, args, signal) => this.#handoff(FINISH_TOOL, args, signal),
 		});
+		return [followup as unknown as ToolDefinition, finish as unknown as ToolDefinition];
 	}
 
-	#readHandoffDecision(): CriticDecision | undefined {
-		if (this.#handoffCallsInTurn.length === 0) {
-			return undefined;
-		}
-		if (this.#handoffCallsInTurn.length > 1) {
-			return {
-				kind: "inconclusive",
-				reason: `Critic invoked multiple handoff tools (${SUBMIT_FOLLOWUP_TOOL_NAME}/${FINISH_TASK_TOOL_NAME}) in the same turn.`,
-			};
-		}
-		const call = this.#handoffCallsInTurn[0];
-		if (call === undefined) {
-			return undefined;
-		}
-		if (call.kind === "invalid") {
-			return {
-				kind: "inconclusive",
-				reason: call.reason,
-			};
-		}
-		if (call.kind === "finished") {
-			return {
-				kind: "finished",
-				...(call.summary !== undefined ? { summary: call.summary } : {}),
-			};
-		}
-		return {
-			kind: "followup",
-			followUp: call.prompt,
-			...(call.review !== undefined ? { review: call.review } : {}),
-			source: "tool",
-		};
-	}
-
-	async #ensureSession(ctx: ExtensionContext, config: ActorCriticConfig): Promise<AgentSession> {
-		const targetModel = resolveCriticModel(ctx, config.criticModel);
-		const targetThinking: ThinkingLevel | undefined =
-			config.criticThinkingLevel ?? ctx.thinkingLevel;
-		const desiredTools = [
-			...new Set([...config.criticTools, SUBMIT_FOLLOWUP_TOOL_NAME, FINISH_TASK_TOOL_NAME]),
-		];
+	/** Reuses the Critic session, or creates it next to the Actor's session. */
+	async #open(ctx: ExtensionContext, settings: Settings): Promise<AgentSession> {
+		const model = resolveModel(ctx, settings.criticModel);
+		const thinkingLevel = settings.criticThinking ?? ctx.thinkingLevel;
+		const tools = [...new Set([...settings.criticTools, ...HANDOFF_TOOLS])];
 
 		if (this.#session !== undefined) {
+			const current = this.#session.model;
 			if (
-				targetModel !== undefined &&
-				(this.#session.model?.provider !== targetModel.provider ||
-					this.#session.model?.id !== targetModel.id)
+				model !== undefined &&
+				(current?.provider !== model.provider || current.id !== model.id)
 			) {
-				await this.#session.setModel(targetModel);
+				await this.#session.setModel(model);
 			}
-			if (targetThinking !== undefined && this.#session.thinkingLevel !== targetThinking) {
-				this.#session.setThinkingLevel(targetThinking);
+			if (thinkingLevel !== undefined) {
+				this.#session.setThinkingLevel(thinkingLevel);
 			}
-			this.#session.setActiveToolsByName(desiredTools);
+			this.#session.setActiveToolsByName(tools);
 			return this.#session;
 		}
 
-		const agentDir = this.#explicitAgentDir ?? getAgentDir();
-		const modelRuntime = this.#explicitModelRuntime ?? extractModelRuntime(ctx.modelRegistry);
+		const agentDir = this.#options.agentDir ?? getAgentDir();
+		const modelRuntime = this.#options.modelRuntime ?? sharedModelRuntime(ctx);
 		const settingsManager = SettingsManager.create(ctx.cwd, agentDir);
-
 		const resourceLoader = new DefaultResourceLoader({
 			cwd: ctx.cwd,
 			agentDir,
@@ -430,192 +385,40 @@ export class CriticRunner {
 			packageCommandOutput: "capture",
 		});
 		await resourceLoader.reload();
-
-		const actorSessionFile = ctx.sessionManager.getSessionFile();
-		let sessionManager: SessionManager;
-		if (actorSessionFile !== undefined) {
-			if (this.#restoredSessionFile !== undefined && existsSync(this.#restoredSessionFile)) {
-				sessionManager = SessionManager.open(this.#restoredSessionFile);
-			} else {
-				const criticSessionDir = join(ctx.sessionManager.getSessionDir(), "critic");
-				sessionManager = SessionManager.create(ctx.cwd, criticSessionDir);
-			}
-		} else {
-			sessionManager = SessionManager.inMemory(ctx.cwd);
-		}
-
-		const submitFollowupTool = this.#createSubmitFollowupTool();
-		const finishTool = this.#createFinishTaskTool();
 		const { session } = await createAgentSession({
 			cwd: ctx.cwd,
 			agentDir,
 			...(modelRuntime !== undefined ? { modelRuntime } : {}),
-			...(targetModel !== undefined ? { model: targetModel } : {}),
-			...(targetThinking !== undefined ? { thinkingLevel: targetThinking } : {}),
-			tools: desiredTools,
-			customTools: [
-				submitFollowupTool as unknown as ToolDefinition,
-				finishTool as unknown as ToolDefinition,
-			],
+			...(model !== undefined ? { model } : {}),
+			...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
+			tools,
+			customTools: this.#handoffTools(),
 			resourceLoader,
-			sessionManager,
+			sessionManager: this.#sessionManager(ctx),
 			settingsManager,
 		});
-
-		if (session.messages.length > 0) {
-			this.#hasStartedDialog = true;
-		}
-		this.#restoredSessionFile = session.sessionFile;
+		this.#hasStarted ||= session.messages.length > 0;
+		this.#sessionFile = session.sessionFile;
 		this.#session = session;
 		return session;
 	}
 
-	public async runTurn(
-		ctx: ExtensionContext,
-		config: ActorCriticConfig,
-		promptText: string,
-		images: readonly ImageContent[],
-		onUsage?: ((record: UsageRecord) => void) | undefined,
-	): Promise<CriticDecision> {
-		// Claim the turn BEFORE initialization: the Critic must count as running
-		// while its session/resources load, otherwise `/actor-critic off` and
-		// mid-task clarifications arriving in that window are misrouted.
-		this.#abortRequestedInTurn = false;
-		this.#handoffCallsInTurn = [];
-		this.#promptDispatched = false;
-		this.#isRunningTurn = true;
-
-		let session: AgentSession;
-		try {
-			session = await this.#ensureSession(ctx, config);
-		} catch (error) {
-			this.#isRunningTurn = false;
-			return {
-				kind: "aborted_or_error",
-				reason: error instanceof Error ? error.message : String(error),
-			};
+	#sessionManager(ctx: ExtensionContext): SessionManager {
+		if (ctx.sessionManager.getSessionFile() === undefined) {
+			return SessionManager.inMemory(ctx.cwd);
 		}
-
-		// An abort that arrived while initializing must win: never send the prompt.
-		if (this.#abortRequestedInTurn) {
-			this.#isRunningTurn = false;
-			return { kind: "aborted_or_error", reason: "Critic turn was aborted." };
-		}
-
-		const startIndex = session.messages.length;
-
-		const unsubscribe = session.subscribe((event) => {
-			if (
-				onUsage !== undefined &&
-				event.type === "message_end" &&
-				event.message.role === "assistant"
-			) {
-				onUsage({
-					kind: "critic",
-					provider: event.message.provider,
-					model: event.message.model,
-					usage: event.message.usage,
-					note: "actor-critic",
-				});
-			}
-		});
-
-		this.#promptDispatched = true;
-		try {
-			await session.prompt(promptText, {
-				expandPromptTemplates: false,
-				...(images.length > 0 ? { images: [...images] } : {}),
-			});
-		} catch (error) {
-			if (session.messages.length > 0) {
-				this.#hasStartedDialog = true;
-			}
-			this.#restoredSessionFile = session.sessionFile;
-			return {
-				kind: "aborted_or_error",
-				reason: error instanceof Error ? error.message : String(error),
-			};
-		} finally {
-			unsubscribe();
-			this.#promptDispatched = false;
-			this.#isRunningTurn = false;
-		}
-
-		if (session.messages.length > 0) {
-			this.#hasStartedDialog = true;
-		}
-		this.#restoredSessionFile = session.sessionFile;
-
-		if (this.#abortRequestedInTurn) {
-			return {
-				kind: "aborted_or_error",
-				reason: "Critic turn was aborted.",
-			};
-		}
-
-		const turnMessages = session.messages.slice(startIndex);
-		const turnAssistants: AssistantMessage[] = [];
-		let failedHandoffToolError: string | undefined;
-		for (const msg of turnMessages) {
-			if (msg.role === "assistant") {
-				turnAssistants.push(msg);
-			} else if (
-				msg.role === "toolResult" &&
-				msg.isError === true &&
-				(msg.toolName === SUBMIT_FOLLOWUP_TOOL_NAME || msg.toolName === FINISH_TASK_TOOL_NAME)
-			) {
-				const errText = msg.content
-					.filter((block): block is { type: "text"; text: string } => block.type === "text")
-					.map((block) => block.text)
-					.join("\n")
-					.trim();
-				failedHandoffToolError =
-					errText.length > 0 ? errText : `Critic called ${msg.toolName} with invalid arguments.`;
-			}
-		}
-
-		const lastAssistant = turnAssistants[turnAssistants.length - 1];
-		if (
-			lastAssistant !== undefined &&
-			(lastAssistant.stopReason === "error" || lastAssistant.stopReason === "aborted")
-		) {
-			return {
-				kind: "aborted_or_error",
-				reason: lastAssistant.errorMessage ?? `Critic stopped with ${lastAssistant.stopReason}`,
-			};
-		}
-
-		const handoff = this.#readHandoffDecision();
-		if (handoff !== undefined) {
-			return handoff;
-		}
-
-		if (failedHandoffToolError !== undefined) {
-			return {
-				kind: "inconclusive",
-				reason: failedHandoffToolError,
-			};
-		}
-
-		if (lastAssistant === undefined) {
-			return {
-				kind: "inconclusive",
-				reason: `Critic produced no assistant response without calling ${SUBMIT_FOLLOWUP_TOOL_NAME} or ${FINISH_TASK_TOOL_NAME}.`,
-			};
-		}
-
-		const finalText = extractAssistantText(lastAssistant);
-		if (finalText.trim().length === 0) {
-			return {
-				kind: "inconclusive",
-				reason: `Critic produced empty output without calling ${SUBMIT_FOLLOWUP_TOOL_NAME} or ${FINISH_TASK_TOOL_NAME}.`,
-			};
-		}
-
-		return {
-			kind: "followup",
-			followUp: finalText,
-			source: "plain_text",
-		};
+		return this.#sessionFile !== undefined && existsSync(this.#sessionFile)
+			? SessionManager.open(this.#sessionFile)
+			: SessionManager.create(ctx.cwd, join(ctx.sessionManager.getSessionDir(), "critic"));
 	}
+}
+
+function readTurn({ decisions, handoffError, lastMessage }: Turn): Decision {
+	if (lastMessage?.stopReason === "error" || lastMessage?.stopReason === "aborted") {
+		return failed(lastMessage.errorMessage ?? `Critic stopped with ${lastMessage.stopReason}`);
+	}
+	if (decisions.length === 0 && handoffError !== "") {
+		return failed(handoffError, true);
+	}
+	return decide(decisions, lastMessage === undefined ? "" : assistantText(lastMessage));
 }
