@@ -226,6 +226,29 @@ export function parseCommand<T extends Table>(table: T, name: string, value: str
 	return parseLayer(table, { [key]: value === "default" ? null : setting.fromText(value) });
 }
 
+export type Command<T extends Table> =
+	| { readonly kind: "status" }
+	| { readonly kind: "reset" }
+	| { readonly kind: "change"; readonly layer: Layer<T>; readonly reply: string };
+
+/** Reads the text after the command name: `status`, `reset`, `on`, `off` or `<setting> <value>`. */
+export function readCommand<T extends Table>(table: T, input: string): Command<T> {
+	const [name = "", ...rest] = input.trim().split(/\s+/);
+	if (name === "" || name === "status") {
+		return { kind: "status" };
+	}
+	if (name === "reset") {
+		return { kind: "reset" };
+	}
+	if (name === "on" || name === "off") {
+		const layer = parseCommand(table, "enabled", name);
+		return { kind: "change", layer, reply: `Actor-Critic is ${name}.` };
+	}
+	const value = rest.join(" ");
+	const layer = parseCommand(table, name, value);
+	return { kind: "change", layer, reply: `Actor-Critic: ${name} ${value}` };
+}
+
 export function describeValues(values: Readonly<Record<string, unknown>>): string {
 	return Object.entries(values)
 		.map(([name, value]) => {

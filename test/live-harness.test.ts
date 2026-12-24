@@ -4,9 +4,9 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
 	ConcurrencyGate,
+	resolveScenarioSelection,
 	SCENARIO_IDS,
 	type ScenarioEvidence,
-	resolveScenarioSelection,
 	writeRunReport,
 } from "./live/verify-openai-compatible.ts";
 

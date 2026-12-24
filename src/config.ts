@@ -3,17 +3,17 @@ import { type ExtensionAPI, getAgentDir } from "@earendil-works/pi-coding-agent"
 import { messageOf } from "./core/decision.ts";
 import { type PromptKey, promptsSetting } from "./core/prompts.ts";
 import {
-	type Layer,
-	type Table,
-	type Values,
 	choice,
 	flag,
+	type Layer,
 	language,
 	mergeLayers,
 	names,
 	parseLayer,
 	readLayer,
+	type Table,
 	text,
+	type Values,
 	wholeNumber,
 } from "./core/settings.ts";
 

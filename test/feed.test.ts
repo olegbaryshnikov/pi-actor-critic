@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { Feed, describeArguments, formatDuration, formatItem } from "../src/core/feed.ts";
+import { describeArguments, Feed, formatDuration, formatItem } from "../src/core/feed.ts";
 
 describe("feed", () => {
 	it("records text, tools and notices in order and reports each change", () => {

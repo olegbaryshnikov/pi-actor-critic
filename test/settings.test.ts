@@ -5,11 +5,11 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
 	type LoadedSettings,
+	loadSettings,
+	registerFlags,
 	SESSION_SETTINGS,
 	SETTINGS,
 	type SettingsSources,
-	loadSettings,
-	registerFlags,
 } from "../src/config.ts";
 import { describeValues, mergeLayers, parseCommand, parseLayer } from "../src/core/settings.ts";
 

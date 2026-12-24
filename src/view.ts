@@ -3,8 +3,8 @@ import {
 	Box,
 	type Component,
 	Container,
-	type TUI,
 	Text,
+	type TUI,
 	truncateToWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";

@@ -1,12 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { LANGUAGES, LOCALES, resolveLocale } from "../src/core/languages.ts";
 import {
-	type PromptSettings,
 	actorPrompt,
 	critiquePrompt,
 	finishedMessage,
 	firstReviewPrompt,
 	notesPrompt,
+	type PromptSettings,
 	planPrompt,
 	resolvePrompts,
 	reviewPrompt,

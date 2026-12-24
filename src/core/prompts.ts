@@ -3,8 +3,8 @@ import { readFileSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { isBlank, messageOf } from "./decision.ts";
 import { DICTIONARY, type Dictionary } from "./dictionary.ts";
-import { LANGUAGES, type Locale, bilingualRule } from "./languages.ts";
-import { type Setting, isRecord } from "./settings.ts";
+import { bilingualRule, LANGUAGES, type Locale } from "./languages.ts";
+import { isRecord, type Setting } from "./settings.ts";
 import { render, splitTemplate } from "./templates.ts";
 
 const INSTRUCTIONS = ["handoffInstruction", "completionInstruction", "clarityInstruction"] as const;

@@ -10,31 +10,25 @@ import type {
 import { matchesKey } from "@earendil-works/pi-tui";
 import {
 	type ConfigFile,
+	loadSettings,
 	SESSION_SETTINGS,
 	SETTINGS,
 	type SessionLayer,
 	type Settings,
-	loadSettings,
 } from "./config.ts";
 import { type Decision, failed, isBlank, isLimitReached, messageOf } from "./core/decision.ts";
 import {
-	type Prompts,
 	actorPrompt,
 	critiquePrompt,
 	finishedMessage,
 	firstReviewPrompt,
 	notesPrompt,
+	type Prompts,
 	planPrompt,
 	resolvePrompts,
 	reviewPrompt,
 } from "./core/prompts.ts";
-import {
-	describeValues,
-	isRecord,
-	mergeLayers,
-	parseCommand,
-	parseLayer,
-} from "./core/settings.ts";
+import { describeValues, isRecord, mergeLayers, parseLayer } from "./core/settings.ts";
 import { Critic, type CriticInput } from "./critic.ts";
 import { actorOutput } from "./transcript.ts";
 import { CRITIQUE_MESSAGE, type CritiqueDetails, LOG_ENTRY, type LogEntry, View } from "./view.ts";
@@ -192,10 +186,10 @@ export class Loop {
 		].join("\n");
 	}
 
-	/** Changes one setting for this session. Throws a usage message when the input is wrong. */
-	change(ctx: ExtensionContext, name: string, value: string): void {
+	/** Changes settings for this session. */
+	change(ctx: ExtensionContext, changes: SessionLayer): void {
 		const shown = this.#settings.show;
-		this.#changes = { ...this.#changes, ...parseCommand(SESSION_SETTINGS, name, value) };
+		this.#changes = { ...this.#changes, ...changes };
 		this.#loadSettings(ctx);
 		if (!this.#settings.enabled) {
 			this.#cancel();

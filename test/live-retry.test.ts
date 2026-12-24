@@ -1,15 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
 	type AttemptResponse,
-	LIVE_RETRY_LIMITS,
-	type RetryLimits,
-	SCENARIO_DEADLINE_MS,
 	abortableSleep,
 	computeBackoffMs,
 	decideRetry,
 	executeWithRetries,
 	isRetryableStatus,
+	LIVE_RETRY_LIMITS,
 	parseRetryAfterMs,
+	type RetryLimits,
+	SCENARIO_DEADLINE_MS,
 } from "./live/live-retry.ts";
 
 const NOW = 1_700_000_000_000;

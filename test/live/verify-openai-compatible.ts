@@ -3,24 +3,24 @@ import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
-	readFileSync,
 	readdirSync,
+	readFileSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
-import { type IncomingMessage, type Server, type ServerResponse, createServer } from "node:http";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+	abortableSleep,
+	executeWithRetries,
 	LIVE_RETRY_LIMITS,
 	type RetryAttemptRecord,
 	type RetryLimits,
 	type RetryOutcomeKind,
 	SCENARIO_DEADLINE_MS,
-	abortableSleep,
-	executeWithRetries,
 } from "./live-retry.ts";
 
 // -----------------------------------------------------------------------------
@@ -2285,7 +2285,7 @@ async function main(): Promise<void> {
 				"utf-8",
 			);
 
-			// With --max-critic-rounds 1:
+			// With --max-rounds 1:
 			// - Critic Turn 1 sees stepTwo() missing -> submit_followup #1 allowed (iterationCount becomes 1) -> Actor Turn 2 adds stepTwo()
 			// - Critic Turn 2 sees stepThree() missing -> submit_followup #2 hits maxRounds (1) -> loop stops immediately without scheduling Actor Turn 3 or reporting completion!
 			proxy.beginScenario({
@@ -2326,7 +2326,7 @@ async function main(): Promise<void> {
 				extensionPath,
 				cwd,
 				agentDir,
-				extraArgs: ["--session-dir", sessionDir, "--max-critic-rounds", "1"],
+				extraArgs: ["--session-dir", sessionDir, "--max-rounds", "1"],
 				prompt: taskPrompt,
 				timeoutMs: CHILD_PROCESS_TIMEOUT_MS,
 				proxy,
@@ -2397,7 +2397,7 @@ async function main(): Promise<void> {
 				endpoint: LIVE_CHAT_COMPLETIONS_URL,
 				mode: "print",
 				fixtureDescription:
-					"Staged check.mjs requiring stepTwo on Critic Turn 1 and stepThree on Critic Turn 2 under --max-critic-rounds 1",
+					"Staged check.mjs requiring stepTwo on Critic Turn 1 and stepThree on Critic Turn 2 under --max-rounds 1",
 				taskPrompt,
 				durationMs: Date.now() - startMs,
 				requestCount: requests.length,

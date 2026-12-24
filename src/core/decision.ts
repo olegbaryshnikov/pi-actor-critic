@@ -37,6 +37,20 @@ export function readDecision(tool: string, args: Readonly<Record<string, unknown
 		: { kind: "followup", prompt, review: optionalText(args["review"]) };
 }
 
+/** One handoff call decides. Plain text without a call counts as a follow-up. */
+export function decide(decisions: readonly Decision[], text: string): Decision {
+	const [decision, ...extra] = decisions;
+	if (extra.length > 0) {
+		return failed("Critic invoked multiple handoff tools in the same turn.", true);
+	}
+	if (decision !== undefined) {
+		return decision;
+	}
+	return isBlank(text)
+		? failed(`Critic answered without calling ${FOLLOWUP_TOOL} or ${FINISH_TOOL}.`, true)
+		: { kind: "followup", prompt: text, review: "" };
+}
+
 /** True when a follow-up may no longer be sent because `maxRounds` is used up (0 = no limit). */
 export function isLimitReached(round: number, maxRounds: number): boolean {
 	return maxRounds > 0 && round >= maxRounds;

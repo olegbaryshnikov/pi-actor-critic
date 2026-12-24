@@ -4,22 +4,22 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import {
 	type FauxProviderHandle,
-	type Message,
-	type TranscriptContext,
 	fauxAssistantMessage,
 	fauxProvider,
 	fauxText,
 	fauxToolCall,
 	getCurrentSystemPrompt,
 	getCurrentTools,
+	type Message,
+	type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import {
 	type AgentSession,
+	createAgentSession,
 	DefaultResourceLoader,
 	ModelRuntime,
 	SessionManager,
 	SettingsManager,
-	createAgentSession,
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CONFIG_FILE_NAME, type ConfigFile } from "../src/config.ts";
@@ -28,8 +28,8 @@ import { createActorCriticExtension } from "../src/index.ts";
 import { STATE_ENTRY } from "../src/loop.ts";
 import {
 	COMPLETION_ENTRY,
-	CRITIQUE_MESSAGE,
 	type CompletionEntry,
+	CRITIQUE_MESSAGE,
 	REVIEW_ENTRY,
 	type ReviewEntry,
 } from "../src/view.ts";
@@ -2572,18 +2572,18 @@ export default function (pi: ExtensionAPI): void {
 		// 2. `submit_followup.parameters.properties.review.description` must NOT advertise `verification evidence`
 		//    (which caused live models to call submit_followup("No further action needed...") after verification instead of finish_task)
 		const submitProps = (
-			submitTool?.parameters as {
-				properties?: Record<string, { description?: string }>;
-			}
-		).properties;
+			submitTool?.parameters as
+				| { properties?: Record<string, { description?: string }> }
+				| undefined
+		)?.properties;
 		expect(submitProps?.["review"]?.description ?? "").not.toMatch(/verification evidence/i);
 		expect(submitProps?.["prompt"]?.description ?? "").toMatch(/work remains|actionable/i);
 
 		const finishProps = (
-			finishTool?.parameters as {
-				properties?: Record<string, { description?: string }>;
-			}
-		).properties;
+			finishTool?.parameters as
+				| { properties?: Record<string, { description?: string }> }
+				| undefined
+		)?.properties;
 		expect(finishProps?.["summary"]?.description ?? "").toMatch(/verification|completion/i);
 
 		// 3. Critic's built system prompt includes explicit `promptGuidelines` forbidding post-completion `submit_followup`

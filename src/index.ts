@@ -3,8 +3,9 @@ import type {
 	ExtensionCommandContext,
 	ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
-import { SESSION_SETTINGS, registerFlags } from "./config.ts";
+import { registerFlags, SESSION_SETTINGS } from "./config.ts";
 import { isBlank, messageOf } from "./core/decision.ts";
+import { readCommand } from "./core/settings.ts";
 import { type ActorCriticOptions, Loop } from "./loop.ts";
 
 export type { ConfigFile } from "./config.ts";
@@ -19,23 +20,16 @@ const COMPLETIONS: readonly string[] = [
 
 /** Runs `/actor-critic <args>` and returns the text to show. */
 function runCommand(loop: Loop, ctx: ExtensionCommandContext, args: string): string {
-	const [name = "", ...rest] = args.trim().split(/\s+/);
-	const value = rest.join(" ");
-	switch (name) {
-		case "":
-		case "status":
-			return loop.describe();
-		case "reset":
-			loop.reset(ctx);
-			return "Actor-Critic was reset.";
-		case "on":
-		case "off":
-			loop.change(ctx, "enabled", name);
-			return `Actor-Critic is ${name}.`;
-		default:
-			loop.change(ctx, name, value);
-			return `Actor-Critic: ${name} ${value}`;
+	const command = readCommand(SESSION_SETTINGS, args);
+	if (command.kind === "status") {
+		return loop.describe();
 	}
+	if (command.kind === "reset") {
+		loop.reset(ctx);
+		return "Actor-Critic was reset.";
+	}
+	loop.change(ctx, command.layer);
+	return command.reply;
 }
 
 export function createActorCriticExtension(options: ActorCriticOptions = {}): ExtensionFactory {

@@ -10,11 +10,11 @@ import {
 } from "@earendil-works/pi-ai";
 import {
 	type AgentSession,
+	createAgentSession,
 	DefaultResourceLoader,
 	ModelRuntime,
 	SessionManager,
 	SettingsManager,
-	createAgentSession,
 } from "@earendil-works/pi-coding-agent";
 import type { Component } from "@earendil-works/pi-tui";
 import { afterEach, describe, expect, it } from "vitest";

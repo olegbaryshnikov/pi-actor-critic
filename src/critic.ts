@@ -5,25 +5,25 @@ import type { Api, AssistantMessage, ImageContent, Model } from "@earendil-works
 import {
 	type AgentSession,
 	type AgentSessionEvent,
+	createAgentSession,
 	DefaultResourceLoader,
+	defineTool,
 	type ExtensionContext,
+	getAgentDir,
 	type ModelRuntime,
 	SessionManager,
 	SettingsManager,
 	type ToolDefinition,
 	type UsageRecord,
-	createAgentSession,
-	defineTool,
-	getAgentDir,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { Settings } from "./config.ts";
 import {
 	type Decision,
+	decide,
 	FINISH_TOOL,
 	FOLLOWUP_TOOL,
 	failed,
-	isBlank,
 	messageOf,
 	readDecision,
 } from "./core/decision.ts";
@@ -178,7 +178,7 @@ export class Critic {
 		}
 		const isIdle = await Promise.race([
 			session.abort().then(() => true),
-			delay(STOP_GRACE_MS, false),
+			delay(STOP_GRACE_MS, false, { ref: false }),
 		]);
 		if (!isIdle && this.#session === session) {
 			// The next turn reopens the session file. Without one, the Critic starts from scratch.
@@ -216,7 +216,7 @@ export class Critic {
 		});
 		try {
 			await Promise.race([this.#work(ctx, settings, turn, input, feed), stopped]);
-			return turn.abort.signal.aborted ? failed("Critic was stopped.") : decide(turn);
+			return turn.abort.signal.aborted ? failed("Critic was stopped.") : readTurn(turn);
 		} catch (error) {
 			return failed(messageOf(error));
 		} finally {
@@ -413,22 +413,12 @@ export class Critic {
 	}
 }
 
-function decide({ decisions, handoffError, lastMessage }: Turn): Decision {
+function readTurn({ decisions, handoffError, lastMessage }: Turn): Decision {
 	if (lastMessage?.stopReason === "error" || lastMessage?.stopReason === "aborted") {
 		return failed(lastMessage.errorMessage ?? `Critic stopped with ${lastMessage.stopReason}`);
 	}
-	const [decision, ...extra] = decisions;
-	if (extra.length > 0) {
-		return failed("Critic invoked multiple handoff tools in the same turn.", true);
-	}
-	if (decision !== undefined) {
-		return decision;
-	}
-	if (handoffError !== "") {
+	if (decisions.length === 0 && handoffError !== "") {
 		return failed(handoffError, true);
 	}
-	const text = lastMessage === undefined ? "" : assistantText(lastMessage);
-	return isBlank(text)
-		? failed(`Critic answered without calling ${FOLLOWUP_TOOL} or ${FINISH_TOOL}.`, true)
-		: { kind: "followup", prompt: text, review: "" };
+	return decide(decisions, lastMessage === undefined ? "" : assistantText(lastMessage));
 }

@@ -1,146 +1,129 @@
 # pi-actor-critic
 
-**Stop copy-pasting review feedback. Give your coding agent a Critic.**
+**Give your coding agent a Critic.**
 
-An extension for [`pi`](https://pi.dev) that automates the **build → review → fix**
-loop: the Actor writes code; the Critic inspects files, runs checks, and requests
-fixes until it verifies the task is done. **Less babysitting. Tool-based review.**
+An extension for [pi](https://pi.dev). You describe a task and the **Actor**, your normal pi
+session, works on it. Then the **Critic**, a second session in the same folder, reads the files,
+runs the checks and sends the Actor back to work until the task is really done.
 
-Separate agent histories. Shared project files. You stay in control.
+![A Russian-speaking Critic guides an English-speaking Actor through a parser, a CLI and its docs](docs/demos/actor-critic-live.gif)
 
-## See it in action
-
-### Live demo · three iterations, eight passing tests
-
-![Live Actor–Critic demo: a Russian-speaking Critic guides an English-speaking Actor through a duration parser, CLI, and documentation](docs/demos/actor-critic-live.gif)
-
-Real `glm-4.5-flash` calls: **parser → CLI → docs**, with Critic checks at each
-stage. Russian Critic, English Actor — independent language settings in action.
-
-<details>
-<summary><strong>15-second walkthrough · spot the bug, fix it, verify</strong></summary>
-
-![Scripted Actor–Critic walkthrough: the Critic catches an empty-array edge case and verifies the Actor's repair](docs/demos/actor-critic-scripted.gif)
-
-The Critic catches an empty-array bug and verifies the repair.
-Scripted model responses; real pi CLI and tools.
-
-</details>
-
-*Demos use shortened waits and editorial captions/turn badges, not extension UI.*
-
-[Install](#installation) · [Quick start](#quick-start) ·
-[Configuration](#configuration) · [How it works](#how-it-works)
+_Real model calls (`glm-4.5-flash`), waiting times shortened. The captions are not part of the extension._
 
 ## How it works
 
-![pi-actor-critic pipeline](docs/diagrams/actor-critic-pipeline.svg)
+```mermaid
+flowchart LR
+    You -- task --> Actor
+    Actor -- result --> Critic
+    Critic -- follow-up --> Actor
+    Critic -- review, summary --> You
+    You -. notes .-> Critic
+```
 
-> Each side keeps its own persistent session; both run in your project's
-> working directory. Dashed lines are optional or user-input paths.
-> `criticFormulatesTask` adds the optional initial route through the Critic.
-> `askBeforeCriticReview` (off by default, skipped outside TUI) gates each
-> review on your input: a non-blank answer goes only to the Critic, a blank
-> answer or dismissed dialog continues the review, and `/actor-critic off`
-> releases a pending checkpoint and stops progression. `midTaskInputRecipient:
-> "actor"` routes mid-task clarifications to the Actor instead.
+- Both agents keep their own session, so neither sees the other's thoughts.
+- The Critic ends every review with a tool call: `submit_followup` (more work) or `finish_task` (done).
+- Its review notes are for you. The Actor only gets the follow-up.
 
-- The Actor's output for each iteration is squashed verbatim and handed to the
-  Critic, which inspects the repository with its own tools.
-- The Critic drives the loop with `submit_followup({ prompt, review? })` —
-  `prompt` reaches the Actor verbatim, `review` notes are shown only to you —
-  or concludes with `finish_task({ summary? })`.
-- Messages you type while the loop runs go to the Critic by default, so you
-  can steer without interrupting the Actor.
-- Optional behaviors: the Critic can formulate the initial task
-  (`criticFormulatesTask`), and an interactive checkpoint can ask for your
-  input before each review (`askBeforeCriticReview`).
-- Task and language setup are delivered only in each session's first dialog —
-  never re-injected on later turns.
+## Install
 
-## Installation
-
-Prerequisites: Node.js ≥ 22.19 and [`pi`](https://pi.dev).
+You need Node.js 22.19 or newer.
 
 ```bash
 git clone https://github.com/olegbaryshnikov/pi-actor-critic.git ~/pi-actor-critic
 pi install ~/pi-actor-critic
 ```
 
-`pi install <path>` registers the checkout in your pi settings; the extension
-runs straight from it — no dependency installation is needed to use it.
-(`npm install` inside the checkout is only for the lint/test tooling, see
-Development below.) To load a checkout ad hoc instead, run it from your
-project with an absolute path: `pi -e /absolute/path/to/pi-actor-critic/src/index.ts`.
+To try it without installing: `pi -e ~/pi-actor-critic/src/index.ts`
 
-## Quick start
+## Use
 
-```bash
-cd ~/projects/your-project    # your repository is the Actor/Critic workspace
-pi
-```
+Start `pi` in your project and describe a task as usual.
 
-Describe a task as usual — the Critic reviews each iteration and drives
-follow-ups until it concludes the task. While the loop runs:
+|                                    |                                                         |
+| ---------------------------------- | ------------------------------------------------------- |
+| Type a message during a task       | The Critic gets it, the Actor is not disturbed          |
+| <kbd>Esc</kbd>                     | Stops whoever is working, Actor or Critic               |
+| `/actor-critic`                    | Shows all settings and the state of the loop            |
+| `/actor-critic <setting> <value>`  | Changes a setting for this session, `default` undoes it |
+| `/actor-critic on`, `off`, `reset` | Switches the Critic, or starts over with a fresh one    |
+| `/critic <note>`                   | Sends a note to the Critic at any time                  |
 
-- `/actor-critic status` — loop state and diagnostics
-- `/critic <message>` — steer the Critic exclusively
-- `/actor-critic off` — stop the loop
+### See what the Critic is doing
 
-## Configuration
+While the Critic works, a panel above the editor shows what it writes, which commands it runs and
+for how long. If nothing happens for 20 seconds, the panel says so, and provider errors and retries
+appear there too. Afterwards the whole turn stays in the transcript; press <kbd>Ctrl</kbd>+<kbd>O</kbd> to see its commands.
 
-Settings merge in this order (later wins): built-in defaults →
-`~/.pi/agent/actor-critic.json` → trusted `.pi/actor-critic.json` →
-programmatic options → CLI flags → `/actor-critic` command overrides.
-Project-local configs are ignored in untrusted workspaces.
+Use `show` to choose whose output you want to see: `both`, only the `actor`, or only the `critic`.
+You can switch at any time with `/actor-critic show critic`. Nothing gets lost: the session always
+keeps the full record.
 
-| Setting | Default | Meaning |
-| --- | --- | --- |
-| `enabled` | `true` | Master switch for the loop. |
-| `followupFormat` | `"user"` | Follow-ups as transparent user messages (`"user"`) or labeled `# Agent critique` notes (`"critique"`). |
-| `midTaskInputRecipient` | `"critic"` | Where mid-task user messages go: exclusively to the Critic, or straight to the Actor. |
-| `criticFormulatesTask` | `false` | Critic turns your query into the Actor's initial task. |
-| `askBeforeCriticReview` | `false` | Opt-in: ask "Anything to add before the Critic reviews?" before each review — interactive TUI only, skipped elsewhere. |
-| `maxCriticRounds` | `10` | Follow-up iterations per task (`0` = unlimited). |
-| `displayMode` | `"both"` | Show `"both"`, only the `"actor"`, or only the `"critic"` output. |
-| `languageRules` | `false` | Explicit per-recipient language rules for both agents. |
-| `actorLanguage` / `criticLanguage` | English (unset) | Independent language preferences (11 locales); unset means English plugin text with no extra instructions. |
-| `criticModel` | Actor's model | Model override for the Critic (`"provider/model"`). |
-| `criticThinkingLevel` | Actor's level | Thinking level for the Critic (`off` … `max`). |
-| `criticTools` | `read, bash, grep, find, ls` | Inspection tools available to the Critic. |
-| `prompts` | built-in English | Prompt/template overrides (inline or file reference). |
+## Settings
 
-Minimal `.pi/actor-critic.json`:
+Put them in `~/.pi/agent/actor-critic.json`, or in `.pi/actor-critic.json` for one project:
 
 ```json
 {
-	"followupFormat": "critique",
-	"maxCriticRounds": 10,
+	"show": "both",
+	"maxRounds": 5,
 	"criticModel": "anthropic/claude-sonnet-4-6",
-	"criticThinkingLevel": "medium",
-	"askBeforeCriticReview": true
+	"criticThinking": "medium"
 }
 ```
 
-The full reference — every option, prompt templates and placeholders,
-languages, CLI flags, slash commands, and known limitations — lives in
-[docs/configuration.md](docs/configuration.md).
+| Setting           | Default                                  |                                                                                                                            |
+| ----------------- | ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `enabled`         | `true`                                   | Turns the Critic on or off.                                                                                                |
+| `show`            | `"both"`                                 | Whose output you see: `"both"`, `"actor"` or `"critic"`.                                                                   |
+| `maxRounds`       | `10`                                     | How many follow-ups the Critic may send per task. `0` means no limit.                                                      |
+| `followupAs`      | `"user"`                                 | How a follow-up reaches the Actor: `"user"`, like a message from you, or `"critique"`, marked as another agent's critique. |
+| `midTaskInput`    | `"critic"`                               | Who gets what you type during a task: `"critic"` or `"actor"`.                                                             |
+| `criticFirst`     | `false`                                  | The Critic reads your request first and writes the Actor's task.                                                           |
+| `askBeforeReview` | `false`                                  | Asks you for a note before every review.                                                                                   |
+| `actorLanguage`   | not set                                  | Language of the Actor, for example `"ru"`.                                                                                 |
+| `criticLanguage`  | not set                                  | Language of the Critic.                                                                                                    |
+| `bilingual`       | `false`                                  | Tells each agent which language to use for whom, see below.                                                                |
+| `criticModel`     | the Actor's                              | `"provider/model"`                                                                                                         |
+| `criticThinking`  | the Actor's                              | `"off"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"` or `"max"`.                                                 |
+| `criticTools`     | `["read", "bash", "grep", "find", "ls"]` | Tools the Critic may use.                                                                                                  |
+| `prompts`         | built-in                                 | [Your own prompts](docs/prompts.md)                                                                                        |
+
+The same names work everywhere: `maxRounds` is `--max-rounds 5` on the command line and
+`/actor-critic maxRounds 5` in a session. If a setting comes from several places, the last one wins:
+global file, project file (only in trusted projects), command line, session.
+
+### Two languages
+
+With `actorLanguage` and `criticLanguage` each agent works in its own language. Add `bilingual` to
+make the rules explicit in both prompts. For example, with
+
+```json
+{ "actorLanguage": "en", "criticLanguage": "ru", "bilingual": true, "followupAs": "critique" }
+```
+
+the Critic writes to you in Russian and to the Actor only in English, and the Actor writes to you in
+English and to the Critic only in Russian. `"critique"` helps here, because otherwise the Actor
+cannot tell the Critic's messages from yours.
+
+Languages: `en`, `ru`, `zh-CN`, `es`, `pt`, `fr`, `de`, `ja`, `ko`, `ar`, `hi`.
+
+## Good to know
+
+- After you change `show`, tool calls that are already on the screen stay as they are.
+- `pi -p` prints only the final messages of the Critic, to stderr. It always prints the Actor's answer.
+- In RPC mode the extension cannot notice an abort during a review. Send `/actor-critic off` instead.
 
 ## Development
 
 ```bash
-npm install        # once: lint/test tooling
-npm run check      # Biome lint/format + strict tsc --noEmit
-npm test           # deterministic Vitest suite (unit, integration, CLI)
-npm run test:live  # optional live-LLM harness, see docs/live-testing.md
+npm install
+npm run check   # lint and types
+npm test        # no model is called
 ```
 
-Git hooks (`husky` + `lint-staged`) run Biome and `tsc` on pre-commit, and
-full checks + tests on pre-push.
+`src/core` is shared with the [Claude Code](https://github.com/olegbaryshnikov/claude-code-actor-critic)
+and [Codex](https://github.com/olegbaryshnikov/codex-actor-critic) ports. Keep files with the same name identical.
 
-The diagram above is plain-text [D2](https://d2lang.com) rendered with TALA
-(D2's built-in layout engine, d2 ≥ 0.11):
-
-```bash
-d2 --layout=tala --pad 40 docs/diagrams/actor-critic-pipeline.d2 docs/diagrams/actor-critic-pipeline.svg
-```
+`npm run test:live` runs the extension against a real model. It needs `LIVE_API_BASE_URL`,
+`LIVE_API_MODEL` and `LIVE_API_KEY_FILE` for any OpenAI-compatible API.
