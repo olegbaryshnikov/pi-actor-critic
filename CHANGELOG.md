@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.3.1]
+
+### Fixed
+
+- Align package and lockfile versions with the published release (`0.3.1`).
+
+This is a release-metadata correction; the Actor–Critic workflow is unchanged.
+
+## [0.3.0]
+
 ### Changed settings
 
 Old names are rejected with a hint to the new one. Flags and `/actor-critic` use the same names.

@@ -1,6 +1,6 @@
 {
 	"name": "pi-actor-critic",
-	"version": "0.1.0",
+	"version": "0.3.1",
 	"description": "Minimalist Actor-Critic loop extension for pi-coding-agent with two persistent continuous sessions.",
 	"type": "module",
 	"license": "MIT",
