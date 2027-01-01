@@ -6,6 +6,11 @@ An extension for [pi](https://pi.dev). You describe a task and the **Actor**, yo
 session, works on it. Then the **Critic**, a second session in the same folder, reads the files,
 runs the checks and sends the Actor back to work until the task is really done.
 
+[![CI](https://github.com/olegbaryshnikov/pi-actor-critic/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/olegbaryshnikov/pi-actor-critic/actions/workflows/ci.yml)
+[![npm version](https://img.shields.io/npm/v/pi-actor-critic)](https://www.npmjs.com/package/pi-actor-critic)
+[![npm downloads per month](https://img.shields.io/npm/dm/pi-actor-critic)](https://www.npmjs.com/package/pi-actor-critic)
+[![License: MIT](https://img.shields.io/npm/l/pi-actor-critic)](LICENSE)
+
 ![The user task appears first; the Russian-speaking Critic guides and verifies two English-speaking Actor stages](docs/demos/actor-critic-live.gif)
 
 _Real run · `criticFirst: true` · Actor EN / Critic RU · `bilingual: true` · `show: "both"`. [Demo notes](docs/demos/README.md). Chronological replay, not native UI; waits removed and excerpts marked._
@@ -28,6 +33,12 @@ flowchart LR
 ## Install
 
 You need Node.js 22.19 and pi 1.0.1 or newer (tested with 1.9.0).
+
+```bash
+pi install npm:pi-actor-critic
+```
+
+Or install from a local checkout:
 
 ```bash
 git clone https://github.com/olegbaryshnikov/pi-actor-critic.git ~/pi-actor-critic
